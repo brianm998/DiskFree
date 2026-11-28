@@ -32,8 +32,29 @@ max_rounds = 3
 on_red = "develop"
 
 [suite.swift]
-# Ad hoc signing: test nodes have no development certificate (decision 1132).
-command = "cd DiskFree && xcodebuild test -project DiskFree.xcodeproj -scheme DiskFree -destination 'platform=macOS' -skip-testing:DiskFreeUITests CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= 2>&1"
+# Not `xcodebuild test`, which hangs on an expired DTServiceHub certificate (decision 1309).
+# The script signs ad hoc: test nodes have no development certificate (decision 1132).
+command = "bash scripts/test-unit.sh"
 parser = "xctest"
 min_tests = 1
 level = "unit"
+env = "xcode"
+
+[environment.xcode]
+# A broken Xcode is the machine's fault, not the task's: the suite waits and retries (decision 1309).
+# The guard lets a branch cut before the script existed run its tests instead of waiting for ever.
+health = "[ ! -f scripts/xcode-health.sh ] || bash scripts/xcode-health.sh"
+
+
+# Which suites a change needs, from the files it touches. Entries add up, so taking
+# a path out of a broader glob needs `override`. A path no glob names runs every suite.
+[impact]
+"docs/**" = []
+"*.md" = []
+"scripts/**" = []
+"scripts/test-unit.sh" = ["swift"]
+"DiskFree/scripts/**" = { suites = [], override = true }
+"DiskFree/**" = ["swift"]
+".mason/**" = ["swift"]
+".github/**" = ["swift"]
+".gitignore" = ["swift"]
