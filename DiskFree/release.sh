@@ -79,6 +79,48 @@ fi
 
 BUILD_NUMBER="${BUILD_NUMBER:-$VERSION}"
 
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MAS_BUNDLE_ID=com.brianinthethecloud.DiskFree
+MAS_CATEGORY=public.app-category.utilities
+
+# altool can print errors and still exit 0 (App Store Connect 500s), so fail
+# on a non-zero exit OR any ERROR / *** Error line in its output.
+run_altool() {
+    local mode="$1" log status
+    log="$(mktemp)"
+    set +e
+    xcrun altool "$mode" -f "$MAS_PKG" -t macos \
+        --apiKey "$APPLE_API_KEY_ID" --apiIssuer "$APPLE_API_ISSUER_ID" 2>&1 | tee "$log"
+    status=${PIPESTATUS[0]}
+    set -e
+    python3 "$HERE/scripts/mas_checks.py" altool --exit-code "$status" "$log" \
+        || { rm -f "$log"; echo "altool $mode failed" >&2; exit 1; }
+    rm -f "$log"
+}
+
+# Expand the exported pkg and check entitlements, Info.plist and slices.
+verify_mas_pkg() {
+    local dir app
+    dir="$(mktemp -d)"
+    rm -rf "$dir"   # pkgutil --expand-full wants a path that does not exist
+    pkgutil --expand-full "$MAS_PKG" "$dir"
+    app="$(find "$dir" -maxdepth 4 -name "${APP_NAME}.app" -type d | head -1)"
+    [[ -n "$app" ]] || { echo "Error: no ${APP_NAME}.app inside ${MAS_PKG}" >&2; exit 1; }
+    codesign -d --entitlements - --xml "$app" > "$dir.ent.plist" 2>/dev/null \
+        || codesign -d --entitlements :- "$app" > "$dir.ent.plist"
+    lipo -archs "$app/Contents/MacOS/${APP_NAME}" > "$dir.archs"
+    python3 "$HERE/scripts/mas_checks.py" pkg \
+        --entitlements "$dir.ent.plist" \
+        --source-entitlements "$HERE/DiskFree/DiskFree.entitlements" \
+        --info-plist "$app/Contents/Info.plist" \
+        --archs "$dir.archs" \
+        --bundle-id "$MAS_BUNDLE_ID" --version "$VERSION" --build "$BUILD_NUMBER" \
+        --category "$MAS_CATEGORY" \
+        || { rm -rf "$dir" "$dir.ent.plist" "$dir.archs"; echo "Error: exported pkg failed verification" >&2; exit 1; }
+    rm -rf "$dir" "$dir.ent.plist" "$dir.archs"
+}
+
+
 PKG_NAME="${BUILD_DIR}/disk_free_${VERSION}.pkg"
 
 rm -rf "${BUILD_DIR}"
@@ -158,13 +200,13 @@ PLIST
     EXPORTED_PKG=$(ls "${BUILD_DIR}"/AppStore/*.pkg | head -1)
     mv "$EXPORTED_PKG" "$MAS_PKG"
 
+    verify_mas_pkg
+
     if $UPLOAD || $VALIDATE; then
         export API_PRIVATE_KEYS_DIR="$(cd "$(dirname "$APPLE_API_KEY_PATH")" && pwd)"
-        xcrun altool --validate-app -f "$MAS_PKG" -t macos \
-            --apiKey "$APPLE_API_KEY_ID" --apiIssuer "$APPLE_API_ISSUER_ID"
+        run_altool --validate-app
         if $UPLOAD; then
-            xcrun altool --upload-app -f "$MAS_PKG" -t macos \
-                --apiKey "$APPLE_API_KEY_ID" --apiIssuer "$APPLE_API_ISSUER_ID"
+            run_altool --upload-app
             echo "uploaded ${MAS_PKG} to App Store Connect"
         fi
     fi

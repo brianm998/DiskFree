@@ -49,6 +49,30 @@ with the box ticked fails with an error naming the missing secrets if
 `MAS_CERTIFICATE_P12_BASE64` is not set; without the box, or on a tag push, the
 missing secret is only a notice.
 
+### Upload safeguards
+
+The checks live in `DiskFree/scripts/mas_checks.py` (unit-tested by
+`python3 -m unittest discover DiskFree/scripts`, which the `test` job also runs):
+
+- When `MAS_CERTIFICATE_P12_BASE64` is set, the job first names every other
+  missing secret (`MAS_CERTIFICATE_PASSWORD`, `MAS_PROVISIONING_PROFILE_BASE64`,
+  `KEYCHAIN_PASSWORD`, `APPLE_TEAM_ID`, `APPLE_API_*`) and fails. It also checks,
+  before archiving, that the profile's application identifier is
+  `<team>.com.brianinthethecloud.DiskFree` and that it is not a development
+  profile (no `ProvisionedDevices`).
+- The installer identity (`3rd Party Mac Developer Installer` or
+  `Mac Installer Distribution`) is chosen from the names actually in the
+  keychain; the job fails if neither is present for the team.
+- After export, `release.sh` expands the pkg and fails unless the app's
+  entitlements are those in `DiskFree.entitlements` plus only the
+  profile-added keys, none false; the Info.plist has the expected bundle ID,
+  version, build number, category and `ITSAppUsesNonExemptEncryption` = false;
+  and the binary has arm64 and x86_64 slices.
+- `altool` can print errors and exit 0, so `--validate-app` and `--upload-app`
+  fail on a non-zero exit or any `ERROR` / `*** Error` line.
+- The TestFlight step re-fetches the release tag first, because checkout can
+  turn an annotated tag into a lightweight one that has lost its message.
+
 ### Toolchain, build number and tests
 
 - `test`, `build` and `app-store` run on `macos-26` and select Xcode with the
