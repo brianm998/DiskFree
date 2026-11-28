@@ -70,6 +70,9 @@ jobs:
           sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
           xcodebuild -version
 
+      - name: Run script tests
+        run: python3 -m unittest discover DiskFree/scripts
+
       - name: Run unit tests
         run: |
           cd DiskFree && xcodebuild test \
@@ -215,6 +218,9 @@ jobs:
           PROFILE_B64: ${{ secrets.MAS_PROVISIONING_PROFILE_BASE64 }}
           KC_PASS: ${{ secrets.KEYCHAIN_PASSWORD }}
           TEAM: ${{ secrets.APPLE_TEAM_ID }}
+          KEY_B64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
           UPLOAD_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.upload_to_app_store }}
         run: |
           if [[ -z "$P12_B64" ]]; then
@@ -226,10 +232,26 @@ jobs:
             echo "has_cert=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [[ -z "$PROFILE_B64" ]]; then
-            echo "::error::MAS_PROVISIONING_PROFILE_BASE64 not set"
+          MISSING=()
+          [[ -n "$P12_PASS" ]]     || MISSING+=(MAS_CERTIFICATE_PASSWORD)
+          [[ -n "$PROFILE_B64" ]]  || MISSING+=(MAS_PROVISIONING_PROFILE_BASE64)
+          [[ -n "$KC_PASS" ]]      || MISSING+=(KEYCHAIN_PASSWORD)
+          [[ -n "$TEAM" ]]         || MISSING+=(APPLE_TEAM_ID)
+          [[ -n "$KEY_B64" ]]      || MISSING+=(APPLE_API_KEY_P8_BASE64)
+          [[ -n "$KEY_ID" ]]       || MISSING+=(APPLE_API_KEY_ID)
+          [[ -n "$ISSUER_ID" ]]    || MISSING+=(APPLE_API_ISSUER_ID)
+          if [[ ${#MISSING[@]} -gt 0 ]]; then
+            echo "::error::MAS_CERTIFICATE_P12_BASE64 is set but these secrets are missing: ${MISSING[*]}"
             exit 1
           fi
+          # Check the profile before spending time on keychain and archive.
+          PROFILE="$RUNNER_TEMP/mas.provisionprofile"
+          echo "$PROFILE_B64" | base64 --decode > "$PROFILE"
+          security cms -D -i "$PROFILE" > "$RUNNER_TEMP/mas-profile.plist"
+          python3 DiskFree/scripts/mas_checks.py profile \
+            --team "$TEAM" --bundle-id com.brianinthethecloud.DiskFree \
+            "$RUNNER_TEMP/mas-profile.plist" \
+            || { echo "::error::Provisioning profile is not a Mac App Store profile for ${TEAM}.com.brianinthethecloud.DiskFree"; exit 1; }
           KC="$RUNNER_TEMP/mas.keychain"
           P12="$RUNNER_TEMP/mas-certs.p12"
           echo "$P12_B64" | base64 --decode > "$P12"
@@ -256,15 +278,13 @@ jobs:
                  "Found Apple Distribution=${APP_N}, Installer=${PKG_N} (need 1 of each)."
             exit 1
           fi
-          if security find-certificate -a -c "Mac Installer Distribution" "$KC" >/dev/null 2>&1; then
-            echo "installer=Mac Installer Distribution" >> "$GITHUB_OUTPUT"
-          else
-            echo "installer=3rd Party Mac Developer Installer" >> "$GITHUB_OUTPUT"
-          fi
+          # find-certificate exits 0 even with no match, so decide by the
+          # names actually present in its output.
+          security find-certificate -a -c "Installer" "$KC" > "$RUNNER_TEMP/installers.txt" || true
+          INSTALLER=$(python3 DiskFree/scripts/mas_checks.py installer --team "$TEAM" "$RUNNER_TEMP/installers.txt")
+          echo "installer=$INSTALLER" >> "$GITHUB_OUTPUT"
 
-          PROFILE="$RUNNER_TEMP/mas.provisionprofile"
-          echo "$PROFILE_B64" | base64 --decode > "$PROFILE"
-          UUID=$(security cms -D -i "$PROFILE" | plutil -extract UUID raw -o - -)
+          UUID=$(plutil -extract UUID raw -o - "$RUNNER_TEMP/mas-profile.plist")
           PDIR="$HOME/Library/MobileDevice/Provisioning Profiles"
           mkdir -p "$PDIR"
           mv "$PROFILE" "$PDIR/$UUID.provisionprofile"
@@ -324,6 +344,8 @@ jobs:
           NOTES="$RUNNER_TEMP/whats-new.txt"
           : > "$NOTES"
           if [[ "$GITHUB_REF" == refs/tags/release/* ]]; then
+            # checkout can replace the annotated tag with a lightweight one.
+            git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
             git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > "$NOTES"
           fi
           if [[ -z "$(tr -d '[:space:]' < "$NOTES")" ]]; then
