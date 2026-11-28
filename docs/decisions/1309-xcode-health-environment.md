@@ -16,3 +16,11 @@ The command in `.mason/mason.toml` passes when the script is absent, so a branch
 
 - MASON runs health checks on the coordinator, so a broken Xcode there holds the `swift` suite even if a node that would run it has a working one.
 - The check covers this failure only. A future Xcode that moves DTServiceHub fails the check with a line saying so, and the path in the script then needs updating.
+
+## Update 2026-11-28: test without `xcodebuild test`
+
+Xcode 26.3's DTServiceHub carries the same expired certificates, and no later Xcode runs on this Intel Mac's macOS, so decision 1201's "install a current Xcode" is not available. This replaces it and the check above.
+
+`scripts/test-unit.sh` builds with `build-for-testing` (hardened runtime off, test builds only) and launches the app with `libXCTestBundleInject.dylib`, which needs no DTServiceHub. It rewrites Swift Testing's result lines into `xcodebuild`'s form for the `xctest` parser. The health check now asks only for `xcodebuild` and that library. The release workflow still runs `xcodebuild test` on GitHub's runners.
+
+A test run that never finishes is ended by MASON's step timeout. A branch cut before the script existed must merge the base before its tests can run.

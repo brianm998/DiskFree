@@ -32,8 +32,9 @@ max_rounds = 3
 on_red = "develop"
 
 [suite.swift]
-# Ad hoc signing: test nodes have no development certificate (decision 1132).
-command = "cd DiskFree && xcodebuild test -project DiskFree.xcodeproj -scheme DiskFree -destination 'platform=macOS' -skip-testing:DiskFreeUITests CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= 2>&1"
+# Not `xcodebuild test`, which hangs on an expired DTServiceHub certificate (decision 1309).
+# The script signs ad hoc: test nodes have no development certificate (decision 1132).
+command = "bash scripts/test-unit.sh"
 parser = "xctest"
 min_tests = 1
 level = "unit"
@@ -51,6 +52,7 @@ health = "[ ! -f scripts/xcode-health.sh ] || bash scripts/xcode-health.sh"
 "docs/**" = []
 "*.md" = []
 "scripts/**" = []
+"scripts/test-unit.sh" = ["swift"]
 "DiskFree/scripts/**" = { suites = [], override = true }
 "DiskFree/**" = ["swift"]
 ".mason/**" = ["swift"]
