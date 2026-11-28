@@ -55,7 +55,7 @@ class Clock:
 
 def run(client, groups, text="notes", timeout=100, clock=None):
     clock = clock or Clock()
-    return tf.distribute(client, "com.DiskFree", "1.0", "5.1", text, groups,
+    return tf.distribute(client, "com.brianinthethecloud.DiskFree", "1.0", "5.1", text, groups,
                          timeout, 10, clock.sleep, clock)
 
 

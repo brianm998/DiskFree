@@ -187,7 +187,7 @@ def main(argv=None):
     p.add_argument("--whats-new", default="")
     p.add_argument("--whats-new-file")
     p.add_argument("--group", action="append", default=[], help="repeatable or comma-separated")
-    p.add_argument("--bundle-id", default="com.DiskFree")
+    p.add_argument("--bundle-id", default="com.brianinthethecloud.DiskFree")
     p.add_argument("--timeout", type=int, default=1800)
     p.add_argument("--poll-interval", type=int, default=30)
     args = p.parse_args(argv)

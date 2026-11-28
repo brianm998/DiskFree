@@ -67,14 +67,14 @@ missing secret is only a notice.
 - `MAS_CERTIFICATE_P12_BASE64` — one .p12 containing both the Apple Distribution
   and the Mac Installer Distribution (3rd Party Mac Developer Installer) identities
 - `MAS_CERTIFICATE_PASSWORD` — password of that .p12
-- `MAS_PROVISIONING_PROFILE_BASE64` — the Mac App Store provisioning profile for `com.DiskFree`
+- `MAS_PROVISIONING_PROFILE_BASE64` — the Mac App Store provisioning profile for `com.brianinthethecloud.DiskFree`
 - Reused from the Developer ID path: `APPLE_TEAM_ID`, `KEYCHAIN_PASSWORD`,
   `APPLE_API_KEY_P8_BASE64`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER_ID`
   (the API key needs the App Manager or Admin role)
 
 ### Manual App Store Connect steps
 
-1. Register the App ID `com.DiskFree` (Certificates, Identifiers & Profiles).
+1. Register the App ID `com.brianinthethecloud.DiskFree` (Certificates, Identifiers & Profiles).
 2. Create the app record in App Store Connect (name, bundle ID, SKU, category, privacy details, screenshots).
 3. Run the release workflow so the build uploads. With `TESTFLIGHT_GROUPS` set (see below) it also waits for processing and hands the build to TestFlight.
 4. In App Store Connect, select the uploaded build on the version page and submit it for review.

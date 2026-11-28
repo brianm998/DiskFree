@@ -4,7 +4,7 @@ import os
 /// App-wide loggers. Mount paths and volume names are logged `privacy: .public`
 /// so the owner can read them in Console.
 enum Log {
-    static let subsystem = "com.DiskFree"
+    static let subsystem = "com.brianinthethecloud.DiskFree"
     static let volumes = Logger(subsystem: subsystem, category: "volumes")
     static let network = Logger(subsystem: subsystem, category: "network")
     static let persistence = Logger(subsystem: subsystem, category: "persistence")

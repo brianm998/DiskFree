@@ -21,7 +21,7 @@ PRODUCTS="$(xcodebuild -showBuildSettings "${ARGS[@]}" 2>/dev/null | awk -F' = '
 
 # The app is sandboxed and can only write inside its container, so it renders
 # there and the script copies the PNGs into the repo.
-STAGE="$HOME/Library/Containers/com.DiskFree/Data/tmp/screenshots"
+STAGE="$HOME/Library/Containers/com.brianinthethecloud.DiskFree/Data/tmp/screenshots"
 rm -rf "$STAGE" "$OUT_DIR"
 mkdir -p "$OUT_DIR"
 "$PRODUCTS/DiskFree.app/Contents/MacOS/DiskFree" -renderScreenshots "$STAGE"
