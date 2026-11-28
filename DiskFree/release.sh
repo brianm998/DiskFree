@@ -29,7 +29,7 @@ set -e
 # via API_PRIVATE_KEYS_DIR, set here to the directory of APPLE_API_KEY_PATH
 # (file must be named AuthKey_<id>.p8).
 # Required env vars for --app-store: APPLE_TEAM_ID, MAS_PROFILE_UUID
-# (UUID or name of the profile for com.DiskFree). For --upload additionally:
+# (UUID or name of the profile for com.brianinthethecloud.DiskFree). For --upload additionally:
 # APPLE_API_KEY_PATH, APPLE_API_KEY_ID, APPLE_API_ISSUER_ID.
 
 BUILD_DIR=.build
@@ -141,7 +141,7 @@ if $APP_STORE; then
     <string>${APPLE_TEAM_ID}</string>
     <key>provisioningProfiles</key>
     <dict>
-        <key>com.DiskFree</key>
+        <key>com.brianinthethecloud.DiskFree</key>
         <string>${MAS_PROFILE_UUID}</string>
     </dict>
 </dict>
@@ -251,7 +251,7 @@ fi
 
 pkgbuild \
     --root "${BUILD_DIR}/AdHoc/${APP_NAME}.app" \
-    --identifier com.diskfree \
+    --identifier com.brianinthethecloud.DiskFree \
     --version "${VERSION}" \
     --install-location "/Applications/${APP_NAME}.app" \
     "${PKG_SIGN_ARG[@]}" \
