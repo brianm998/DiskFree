@@ -1,5 +1,35 @@
 # Disk Free — Release Notes
 
+## 1.0.0 — Mac App Store release
+
+First release for the Mac App Store. Since 0.1.1:
+
+**Volumes**
+- Finds NFS and WebDAV shares as well as SMB and AFP, remembers shares across relaunches, and rejects samples taken from the wrong mount
+- Local volumes are identified by UUID rather than name, so renames no longer split a volume's history
+- Mounts, unmounts and renames are picked up immediately; unplugged volumes show as not connected
+- Read-only local volumes are listed and marked read-only (disk images are excluded)
+- New volumes are shown by default, and volumes you hide stay hidden across launches
+- Network volumes now get low-space alerts too, with hysteresis so they do not repeat
+
+**Charts and display**
+- Cheaper chart updates, with gaps shown where no data was collected
+- Sizes are shown like Finder (decimal units)
+- The low-space indicator pulses briefly instead of blinking forever, and respects Reduce Motion; colours adapt to Dark Mode
+
+**Reliability**
+- Volume checks run off the main thread with timeouts, so one slow or hung volume no longer stalls the others
+- History is saved every 5 minutes, atomically; settings are decoded tolerantly and polling settings are clamped to sane ranges
+- Changing the alert thresholds applies to volumes already shown
+- One main window with a single app-level model, and a real About panel
+
+**App Store**
+- Sandboxed, with no file-access entitlement beyond the sandbox itself
+- New app icon, privacy manifest and privacy policy; no data is collected
+
+**Storage**
+- History and settings are JSON files in the app's sandbox container (`~/Library/Containers/com.brianinthethecloud.DiskFree/Data/Documents`), not your own Documents folder. Files from earlier, unsandboxed versions are not migrated.
+
 ## 0.1.0 — Initial Release
 
 First public release of Disk Free, a free and open-source macOS app for monitoring
@@ -29,7 +59,7 @@ free space across local and network volumes in real time.
 **Settings**
 - Per-volume opt-in/opt-out for both local and network volumes
 - Select All / Clear All shortcuts for local volume list
-- All settings and historical records persist to the Documents folder as JSON
+- All settings and historical records persist as JSON in the Documents folder (inside the app's sandbox container from 1.0.0)
 
 ### Requirements
 
