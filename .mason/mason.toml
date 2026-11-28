@@ -37,14 +37,13 @@ command = "cd DiskFree && xcodebuild test -project DiskFree.xcodeproj -scheme Di
 parser = "xctest"
 min_tests = 1
 level = "unit"
-<<<<<<< HEAD
 env = "xcode"
 
 [environment.xcode]
 # A broken Xcode is the machine's fault, not the task's: the suite waits and retries (decision 1309).
 # The guard lets a branch cut before the script existed run its tests instead of waiting for ever.
 health = "[ ! -f scripts/xcode-health.sh ] || bash scripts/xcode-health.sh"
-=======
+
 
 # Which suites a change needs, from the files it touches. Entries add up, so taking
 # a path out of a broader glob needs `override`. A path no glob names runs every suite.
@@ -57,4 +56,3 @@ health = "[ ! -f scripts/xcode-health.sh ] || bash scripts/xcode-health.sh"
 ".mason/**" = ["swift"]
 ".github/**" = ["swift"]
 ".gitignore" = ["swift"]
->>>>>>> origin/main
