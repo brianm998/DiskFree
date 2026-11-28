@@ -19,17 +19,17 @@ Source text for the App Store listing, to paste into App Store Connect. Each fie
 
 Watch free space on every local and network volume in real time. Live charts, colour-coded fullness and spoken low-space alerts. No data collected.
 
-## Keywords (85 / 100)
+## Keywords (89 / 100)
 
-disk,free space,storage,volume,monitor,network,SMB,drive,capacity,alert,chart,SSD,NAS
+disk,free space,storage,volume,monitor,network,SMB,NFS,drive,capacity,alert,chart,SSD,NAS
 
-## Description (1512 / 4000)
+## Description (1555 / 4000)
 
 Disk Free shows you how much free space every volume on your Mac has, live, so you notice a filling disk before it becomes a problem.
 
 VOLUME MONITORING
 • Tracks free and used space on all mounted local volumes: internal, external and ejectable
-• Supports network volumes over SMB and AFP, queried in parallel with a timeout so a slow share never hangs the app
+• Supports network volumes over SMB, AFP, NFS and WebDAV, queried in parallel with a timeout so a slow share never hangs the app
 • Configurable polling: local volumes every 4 seconds and network volumes every 30 seconds by default
 • Keeps a configurable window of history (60 minutes by default) and reloads it on the next launch
 
@@ -44,7 +44,7 @@ SPOKEN ALERTS
 • Hear a warning when free space on any volume drops below a threshold you choose (100 GB by default)
 • Hear an error at a second, lower threshold (20 GB by default)
 • Pick a different macOS voice for warnings and for errors
-• Alerts fire when a threshold is crossed, not continuously
+• Alerts fire when a threshold is crossed, not continuously, for local and network volumes
 
 SETTINGS
 • Choose which local and network volumes to show
@@ -71,12 +71,12 @@ All questions answered **None**: cartoon or fantasy violence, realistic violence
 
 The app uses no non-exempt encryption. It has no network access of its own and implements no cryptography. Answer "No" to the encryption question (equivalently, `ITSAppUsesNonExemptEncryption` = NO).
 
-## Review notes (677 / 4000)
+## Review notes (713 / 4000)
 
 Disk Free has no sign-in and no demo account. Launch it and it immediately lists the volumes mounted on the Mac.
 
-Network volumes: the app does not connect to anything itself. It reads the free space of SMB/AFP shares that are already mounted in Finder. If the reviewer has none mounted, only local volumes appear, and that is expected.
+Network volumes: the app does not connect to anything itself. It reads the free space of SMB/AFP/NFS/WebDAV shares that are already mounted in Finder. If the reviewer has none mounted, only local volumes appear, and that is expected.
 
-Spoken alerts: when free space on a volume drops below a threshold (Settings > Audio), the app speaks a warning using the macOS speech synthesizer, locally. They are off until enabled in Settings and can be tested with the Test button there. No audio or text leaves the Mac.
+Spoken alerts: when free space on a volume drops below a threshold (Settings > Audio; 100 GB for warnings, 20 GB for errors by default), the app speaks a warning using the macOS speech synthesizer, locally. They are on by default and can be switched off in Settings. No audio or text leaves the Mac.
 
 The app collects no data and uses no network access of its own.

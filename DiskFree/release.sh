@@ -34,7 +34,7 @@ set -e
 
 BUILD_DIR=.build
 APP_NAME=DiskFree
-VERSION="0.1.1"
+VERSION="1.0.0"
 BUILD_NUMBER=""
 SIGN_IDENTITY=""
 NOTARIZE=false
