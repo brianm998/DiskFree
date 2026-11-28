@@ -37,3 +37,15 @@ command = "cd DiskFree && xcodebuild test -project DiskFree.xcodeproj -scheme Di
 parser = "xctest"
 min_tests = 1
 level = "unit"
+
+# Which suites a change needs, from the files it touches. Entries add up, so taking
+# a path out of a broader glob needs `override`. A path no glob names runs every suite.
+[impact]
+"docs/**" = []
+"*.md" = []
+"scripts/**" = []
+"DiskFree/scripts/**" = { suites = [], override = true }
+"DiskFree/**" = ["swift"]
+".mason/**" = ["swift"]
+".github/**" = ["swift"]
+".gitignore" = ["swift"]
