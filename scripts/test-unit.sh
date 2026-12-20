@@ -39,8 +39,9 @@ if [ "$status" -ne 0 ]; then
     echo "test-unit: the app exited with status $status (signal $((status > 128 ? status - 128 : 0)))" >&2
     xcodebuild -version >&2 || true
     sleep 5 # the crash report is written after the process dies
-    ips="$(find "$HOME/Library/Logs/DiagnosticReports" -name 'DiskFree*.ips' -newer "$marker" \
+    ips="$(find "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports -name 'DiskFree*.ips' -newer "$marker" \
         -exec ls -t {} + 2>/dev/null | head -1 || true)"
+    echo "test-unit: user $(id -un), HOME=$HOME" >&2
     if [ -n "$ips" ]; then
         echo "test-unit: crash report $ips" >&2
         grep -o '"exception" *: *{[^}]*}' "$ips" | head -1 >&2 || true
@@ -48,6 +49,13 @@ if [ "$status" -ne 0 ]; then
         grep -o '"symbol" *: *"[^"]*"' "$ips" | head -15 >&2 || true
     else
         echo "test-unit: no new DiskFree crash report found" >&2
+        # Rerun with dyld tracing: the last lines before the trap show what was loading.
+        echo "test-unit: rerunning with DYLD_PRINT_LIBRARIES (last 40 lines):" >&2
+        DYLD_PRINT_LIBRARIES=1 DYLD_PRINT_TO_STDERR=1 DYLD_INSERT_LIBRARIES="$inject" \
+            DYLD_FRAMEWORK_PATH="$libs" DYLD_LIBRARY_PATH="$libs" XCInjectBundleInto="$app" \
+            XCTestBundlePath="$bundle" "$app" 2>&1 | tail -40 >&2 || true
+        echo "test-unit: signature of the app:" >&2
+        codesign -dvv --entitlements - "$app" 2>&1 | head -30 >&2 || true
     fi
 fi
 exit "$status"
