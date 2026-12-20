@@ -27,6 +27,27 @@ libs="$dev/Library/Frameworks:$dev/Library/PrivateFrameworks:$dev/usr/lib:$produ
 
 # Swift Testing's result lines are rewritten into the form `xcodebuild test` prints, so one
 # parser counts them together with XCTest's. pipefail keeps the app's exit status.
+# The app's output goes to a file first, so its exit status survives and a crash can be reported.
+out="$(mktemp)"; marker="$(mktemp)"
+trap 'rm -f "$out" "$marker"' EXIT
+status=0
 DYLD_INSERT_LIBRARIES="$inject" DYLD_FRAMEWORK_PATH="$libs" DYLD_LIBRARY_PATH="$libs" \
-    XCInjectBundleInto="$app" XCTestBundlePath="$bundle" "$app" 2>&1 |
-    LC_ALL=C sed -E "/ Test run /!s/^[^ A-Za-z]+ +Test (.+) (passed|failed) after .*/Test case '\1' \2/"
+    XCInjectBundleInto="$app" XCTestBundlePath="$bundle" "$app" >"$out" 2>&1 || status=$?
+LC_ALL=C sed -E "/ Test run /!s/^[^ A-Za-z]+ +Test (.+) (passed|failed) after .*/Test case '\1' \2/" "$out"
+
+if [ "$status" -ne 0 ]; then
+    echo "test-unit: the app exited with status $status (signal $((status > 128 ? status - 128 : 0)))" >&2
+    xcodebuild -version >&2 || true
+    sleep 5 # the crash report is written after the process dies
+    ips="$(find "$HOME/Library/Logs/DiagnosticReports" -name 'DiskFree*.ips' -newer "$marker" \
+        -exec ls -t {} + 2>/dev/null | head -1 || true)"
+    if [ -n "$ips" ]; then
+        echo "test-unit: crash report $ips" >&2
+        grep -o '"exception" *: *{[^}]*}' "$ips" | head -1 >&2 || true
+        echo "test-unit: first 15 frames in the report:" >&2
+        grep -o '"symbol" *: *"[^"]*"' "$ips" | head -15 >&2 || true
+    else
+        echo "test-unit: no new DiskFree crash report found" >&2
+    fi
+fi
+exit "$status"
