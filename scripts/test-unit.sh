@@ -7,9 +7,11 @@ set -euo pipefail
 cd "$(dirname "$0")/../DiskFree"
 
 # Ad hoc signing, and no hardened runtime so the injection library can load. Test builds only.
+# No entitlements file either: an ad hoc signed, sandboxed app launched from a shell with the
+# injection variables dies in sandbox setup with SIGTRAP before main (decision 3179).
 args=(-project DiskFree.xcodeproj -scheme DiskFree -destination 'platform=macOS'
     -skip-testing:DiskFreeUITests CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=
-    ENABLE_HARDENED_RUNTIME=NO)
+    ENABLE_HARDENED_RUNTIME=NO CODE_SIGN_ENTITLEMENTS=)
 
 xcodebuild build-for-testing "${args[@]}" 2>&1
 
@@ -54,6 +56,10 @@ if [ "$status" -ne 0 ]; then
         DYLD_PRINT_LIBRARIES=1 DYLD_PRINT_TO_STDERR=1 DYLD_INSERT_LIBRARIES="$inject" \
             DYLD_FRAMEWORK_PATH="$libs" DYLD_LIBRARY_PATH="$libs" XCInjectBundleInto="$app" \
             XCTestBundlePath="$bundle" "$app" 2>&1 | tail -40 >&2 || true
+        echo "test-unit: sandbox and secinit messages of the last 2 minutes:" >&2
+        /usr/bin/log show --last 2m --style compact \
+            --predicate 'process == "DiskFree" OR sender == "libsystem_secinit.dylib" OR sender == "Sandbox"' \
+            2>&1 | tail -30 >&2 || true
         echo "test-unit: signature of the app:" >&2
         codesign -dvv --entitlements - "$app" 2>&1 | head -30 >&2 || true
     fi
