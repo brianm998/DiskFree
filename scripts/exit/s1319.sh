@@ -25,5 +25,5 @@ out="$(check)" && fail "passed with no injection library"
 [[ "$out" == *"libXCTestBundleInject"* && "$out" != *$'\n'* ]] || fail "unexpected reason: $out"
 
 touch "$lib/libXCTestBundleInject.dylib"
-check || fail "rejected an Xcode with both"
+XCODE_HEALTH_SKIP_PROBE=1 check || fail "rejected an Xcode with both"
 echo "s1319: ok"
