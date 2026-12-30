@@ -62,10 +62,15 @@ public final class ViewModel {
     private func pushThresholdsToVolumes() {
         let warning = preferences.lowSpaceWarningThresholdGigs
         let error = preferences.lowSpaceErrorThresholdGigs
+        // the poll interval each kind of volume samples at; the didSet on
+        // pollIntervalSeconds only recomputes the chart on a real change
+        let localInterval = TimeInterval(Self.effectiveLocalInterval(preferences.localPollIntervalSeconds))
+        let networkInterval = TimeInterval(Self.effectiveNetworkInterval(preferences.networkPollIntervalSeconds))
         for v in localVolumes + networkVolumes {
             if v.lowSpaceWarningThresholdGigs != warning { v.lowSpaceWarningThresholdGigs = warning }
             if v.lowSpaceErrorThresholdGigs != error { v.lowSpaceErrorThresholdGigs = error }
             v.retentionSeconds = preferences.maxDataAgeMinutes * 60
+            v.pollIntervalSeconds = v.isNetwork ? networkInterval : localInterval
         }
     }
     
