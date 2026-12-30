@@ -25,7 +25,8 @@ struct VolumeHistoryTests {
             h.appending(s(500, t))
             t += 4
         }
-        #expect(h.newest == 30 * 86_400 - 4)
+        let expectedNewest: TimeInterval = 30 * 86_400 - 4
+        #expect(h.newest == expectedNewest)
         #expect(h.raw.count <= VolumeHistory.rawCap + VolumeHistory.rawTrimSlack)
         #expect(h.bucketsMinute.count <= 1_381)
         #expect(h.bucketsTenMinute.count <= 865)
