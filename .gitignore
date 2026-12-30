@@ -10,3 +10,6 @@ xcuserdata/
 
 # Python bytecode
 __pycache__/
+
+# Test coverage byproducts written next to the test host
+*.profraw

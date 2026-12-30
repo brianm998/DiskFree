@@ -471,74 +471,34 @@ public final class ViewModel {
         for t in tasks { t?.cancel(); await t?.value }
     }
 
+    /// The Y axis to use when there is nothing to plot (no volumes yet, none
+    /// selected, or both curves switched off): a small, usable range instead of
+    /// a sentinel or a zero-height axis.
+    static let emptyChartRange: ClosedRange<UInt> = 0...100
+
     public func chartRange(showFree: Bool, showUsed: Bool) -> ClosedRange<UInt> {
+        guard showFree || showUsed else { return Self.emptyChartRange }
 
-        var min = minGigs(showFree: showFree, showUsed: showUsed)
-        var max = maxGigs(showFree: showFree, showUsed: showUsed)
+        // only volumes that will actually draw a line can shape the axis
+        let plotted = (localVolumes + networkVolumes).filter {
+            $0.isSelected && $0.isMounted && !$0.chartSizes.isEmpty
+        }
+        guard !plotted.isEmpty else { return Self.emptyChartRange }
 
-        if min<max {
+        let plotMin = plotted.reduce(UInt.max) { Swift.min($0, $1.minGigs(showFree: showFree, showUsed: showUsed)) }
+        let plotMax = plotted.reduce(UInt(0)) { Swift.max($0, $1.maxGigs(showFree: showFree, showUsed: showUsed)) }
 
-            let bufferGigs = (max-min)/8
+        guard plotMin < plotMax else {
+            // a flat line still needs an axis with some height
+            return 0...Swift.max(plotMax, 1)
+        }
 
-            if min > bufferGigs {
-                min -= bufferGigs
-            } else {
-                min = 0
-            }
-            if max < UInt.max - bufferGigs {
-                max += bufferGigs
-            } else {
-                max = UInt.max
-            }
-            
-            return min...max
-        } else {
-            return 0...max
-        }
-    }
-    
-    private func minGigs(showFree: Bool, showUsed: Bool) -> UInt {
-        var ret = UInt.max<<8
-        if localVolumes.count == 0,
-           networkVolumes.count == 0
-        {
-            return 0
-        }
-        for volumeViewModel in localVolumes {
-            if volumeViewModel.isSelected && volumeViewModel.isMounted {
-                let maxGigs = volumeViewModel.minGigs(showFree: showFree, showUsed: showUsed)
-                if maxGigs < ret { ret = maxGigs }
-            }
-        }
-        for volumeViewModel in networkVolumes {
-            if volumeViewModel.isSelected && volumeViewModel.isMounted {
-                let maxGigs = volumeViewModel.minGigs(showFree: showFree, showUsed: showUsed)
-                if maxGigs < ret { ret = maxGigs }
-            }
-        }
-        return ret
-    }
+        let bufferGigs = (plotMax-plotMin)/8
 
-    private func maxGigs(showFree: Bool, showUsed: Bool) -> UInt {
-        var ret: UInt = 0
-        if localVolumes.count == 0,
-           networkVolumes.count == 0
-        {
-            return UInt.max<<8
-        }
-        for volumeViewModel in localVolumes {
-            if volumeViewModel.isSelected && volumeViewModel.isMounted {
-                let maxGigs = volumeViewModel.maxGigs(showFree: showFree, showUsed: showUsed)
-                if maxGigs > ret { ret = maxGigs }
-            }
-        }
-        for volumeViewModel in networkVolumes {
-            if volumeViewModel.isSelected && volumeViewModel.isMounted {
-                let maxGigs = volumeViewModel.maxGigs(showFree: showFree, showUsed: showUsed)
-                if maxGigs > ret { ret = maxGigs }
-            }
-        }
-        return ret
+        let min = plotMin > bufferGigs ? plotMin - bufferGigs : 0
+        let max = plotMax < UInt.max - bufferGigs ? plotMax + bufferGigs : UInt.max
+
+        return min...max
     }
     
     func clearAll() {
