@@ -322,30 +322,7 @@ public final class ViewModel {
              reconcile the existing network volumes with new ones
              create view models for new network volumes
              */
-            for newVolume in newNetworkVolumes {
-                var isNew = true
-                for volumeView in networkVolumes {
-                    if volumeView.volume == newVolume {
-                        // set sizes here
-                        if let sizes = sizeRecords[volumeView.volume.key] {
-                            volumeView.sizes = sizes
-                        }
-                        isNew = false
-                        break
-                    }
-                }
-
-                if isNew {
-                    let viewModel = VolumeViewModel(volume: newVolume,
-                                                    color: .purple,
-                                                    preferences: preferences)
-                    viewModel.isSelected = !preferences.networkVolumesHidden.contains(newVolume.localMount)
-                    if let sizes = sizeRecords[newVolume.localMount] {
-                        viewModel.sizes = sizes
-                    }
-                    networkVolumes.append(viewModel)
-                }
-            }
+            reconcileNetworkVolumes(with: newNetworkVolumes, records: sizeRecords)
         } catch is CancellationError {
             return nil
         } catch {
@@ -820,6 +797,34 @@ public final class ViewModel {
                                          preferences: preferences)
                 vm.isSelected = !preferences.localVolumesHidden.contains(volume.key)
                 localVolumes.append(vm)
+            }
+        }
+    }
+
+    /// Merge the currently mounted network shares into networkVolumes, by key
+    /// (the mount path, which is also what the records and the hidden set use).
+    /// A share remounted with another user, host or protocol keeps its view model
+    /// — so its id, selection, history and alert state survive — and only its
+    /// volume is replaced, and only when it really changed, so an ordinary poll
+    /// does not invalidate the views.  Shares never seen before are appended.
+    func reconcileNetworkVolumes(with volumes: [NetworkVolume], records: NetworkVolumeRecords) {
+        for newVolume in volumes {
+            if let existing = networkVolumes.first(where: { $0.volume.key == newVolume.localMount }) {
+                if !(existing.volume == newVolume) {
+                    existing.volume = .network(newVolume)
+                }
+                if let sizes = records[newVolume.localMount] {
+                    existing.sizes = sizes
+                }
+            } else {
+                let viewModel = VolumeViewModel(volume: .network(newVolume),
+                                                color: .purple,
+                                                preferences: preferences)
+                viewModel.isSelected = !preferences.networkVolumesHidden.contains(newVolume.localMount)
+                if let sizes = records[newVolume.localMount] {
+                    viewModel.sizes = sizes
+                }
+                networkVolumes.append(viewModel)
             }
         }
     }
