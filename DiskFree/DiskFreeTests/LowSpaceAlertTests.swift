@@ -59,4 +59,35 @@ struct LowSpaceAlertTests {
         feed(vm, v, [30, 10, 40, 5])
         #expect(said().isEmpty)
     }
+
+    // A share that goes not connected speaks nothing, and reconnecting with a
+    // still-low sample does not repeat the announcement.
+    @Test func disconnectedShareSpeaksNothingOnStaleNorOnReconnect() async {
+        let (vm, v, said) = setup()
+        vm.persistsToDisk = false
+        let share = NetworkVolume(username: "u", remoteHost: "h", remotePath: "/p",
+                                  localMount: "/mnt/x", type: "smbfs")
+        vm.networkVolumes = [v]
+        // first poll records a healthy sample (no alert: nothing to compare to)
+        await vm.networkRecordViewUpdate(volumes: [share],
+                                         records: ["/mnt/x": [size(gigs: 100)]])
+        #expect(said().isEmpty)
+        // second poll drops below the warning threshold: announced once
+        await vm.networkRecordViewUpdate(volumes: [share],
+                                         records: ["/mnt/x": [size(gigs: 100), size(gigs: 19)]])
+        #expect(said().count == 1)
+        // the share stops answering: shown as not connected
+        vm.reconcileNetworkShares([share],
+                                  missedPolls: ["/mnt/x": ViewModel.networkShareMissLimit])
+        #expect(!v.isMounted)
+        await vm.networkRecordViewUpdate(volumes: [share],
+                                         records: ["/mnt/x": [size(gigs: 100), size(gigs: 19)]])
+        #expect(said().count == 1) // nothing for a disconnected share
+        // it reconnects with a still-low sample: no repeated announcement
+        vm.reconcileNetworkShares([share])
+        #expect(v.isMounted)
+        await vm.networkRecordViewUpdate(volumes: [share],
+                                         records: ["/mnt/x": [size(gigs: 100), size(gigs: 19), size(gigs: 18)]])
+        #expect(said().count == 1)
+    }
 }
