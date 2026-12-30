@@ -85,6 +85,7 @@ enum ScreenshotMode {
             let vm = VolumeViewModel(volume: volume, color: colors[i], preferences: prefs)
             let sizes = records(for: spec, endingAt: now)
             vm.sizes = sizes
+            vm.history = VolumeHistory.seeded(with: sizes)
             vm.lastSize = sizes.last
             vm.isSelected = true
             local.append(vm)
@@ -96,6 +97,7 @@ enum ScreenshotMode {
             let vm = VolumeViewModel(volume: volume, color: .purple, preferences: prefs)
             let sizes = records(for: spec, endingAt: now)
             vm.sizes = sizes
+            vm.history = VolumeHistory.seeded(with: sizes)
             vm.lastSize = sizes.last
             vm.isSelected = true
             network.append(vm)
@@ -103,7 +105,6 @@ enum ScreenshotMode {
         viewModel.preferences = prefs
         viewModel.localVolumes = local
         viewModel.networkVolumes = network
-        viewModel.volumeRecordsTimeDurationSeconds = 3570
         viewModel.applyDemoColors()
     }
 }

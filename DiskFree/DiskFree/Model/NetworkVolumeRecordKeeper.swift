@@ -2,45 +2,26 @@ import Foundation
 
 /*
 
- An actor that keeps a record of volume sizes on file.
+ Keeps the known network shares on file.  Volume records live in
+ `HistoryRecordKeeper` (decision 4528); this keeper only stores the shares
+ remembered across runs, so idle automounted ones are probed (and remounted)
+ after a relaunch.
 
  */
+
 public actor NetworkVolumeRecordKeeper {
 
-    let recordFilename: String
-    
     /// number of completed writes (for tests)
     private(set) var saveCount = 0
+
+    let knownFilename: String
 
     /// `directory` defaults to the user's Documents folder.
     init?(directory: URL? = nil) {
         guard let dir = directory ?? FileManager.default.urls(for: .documentDirectory,
                                                               in: .userDomainMask).last
         else { return nil }
-        self.recordFilename = dir.appendingPathComponent("NetworkVolumeRecords.json").path
-    }
-
-    func loadRecords() async throws -> NetworkVolumeRecords {
-        if FileManager.default.fileExists(atPath: recordFilename) {
-            let data = try Data(contentsOf: URL(fileURLWithPath: recordFilename))
-            let decoder = JSONDecoder()
-            return try decoder.decode(NetworkVolumeRecords.self, from: data)
-        } else {
-            // no file found at path, return empty dict
-            return [:]
-        }
-    }
-
-    func save(records: NetworkVolumeRecords) async throws {
-        let jsonData = try JSONEncoder().encode(records)
-        try jsonData.write(to: URL(fileURLWithPath: recordFilename), options: [.atomic])
-        saveCount += 1
-    }
-
-    // known shares, persisted so idle automounted shares are probed after a relaunch
-    var knownFilename: String {
-        URL(fileURLWithPath: recordFilename).deletingLastPathComponent()
-            .appendingPathComponent("NetworkVolumesKnown.json").path
+        self.knownFilename = dir.appendingPathComponent("NetworkVolumesKnown.json").path
     }
 
     func loadKnown() async throws -> [KnownNetworkVolume] {
@@ -52,6 +33,7 @@ public actor NetworkVolumeRecordKeeper {
     func save(known: [KnownNetworkVolume]) async throws {
         let data = try JSONEncoder().encode(known)
         try data.write(to: URL(fileURLWithPath: knownFilename), options: [.atomic])
+        saveCount += 1
     }
 }
 

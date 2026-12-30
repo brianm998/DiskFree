@@ -199,30 +199,46 @@ struct PreferencesTests {
     }
 
     @Test func outOfRangeValuesAreClamped() throws {
-        for (raw, local, net, age) in [(0, 1, 5, 1.0), (-5, 1, 5, 1.0), (100000, 3600, 3600, 1440.0)] {
-            let json = "{\"localPollIntervalSeconds\": \(raw), \"networkPollIntervalSeconds\": \(raw), \"maxDataAgeMinutes\": \(raw)}"
+        for (raw, local, net) in [(0, 1, 5), (-5, 1, 5), (100000, 3600, 3600)] {
+            let json = "{\"localPollIntervalSeconds\": \(raw), \"networkPollIntervalSeconds\": \(raw)}"
             let p = try JSONDecoder().decode(Preferences.self, from: Data(json.utf8))
             #expect(p.localPollIntervalSeconds == local)
             #expect(p.networkPollIntervalSeconds == net)
-            #expect(p.maxDataAgeMinutes == age)
         }
         var q = Preferences()
         q.localPollIntervalSeconds = 0
         #expect(q.sanitized().localPollIntervalSeconds == 1)
     }
 
+    /// The range choice round-trips through preferences, and a range written
+    /// by another version takes the default instead of failing the file.
+    @Test func historyRangeRoundTripsAndTakesDefaultWhenUnknown() throws {
+        let p = Preferences()
+        #expect(p.historyRange == .hour1)
+        var q = p
+        q.historyRange = .days30
+        let round = try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(q))
+        #expect(round.historyRange == .days30)
+        let unknown = Data("{\"historyRange\": \"radial\", \"localPollIntervalSeconds\": 9}".utf8)
+        let r = try JSONDecoder().decode(Preferences.self, from: unknown)
+        #expect(r.historyRange == .hour1)
+        #expect(r.localPollIntervalSeconds == 9)
+    }
+
     @Test func atomicWriteOverwritesAndThrowsOnBadDirectory() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        let keeper = try #require(LocalVolumeRecordKeeper(directory: dir))
+        let keeper = try #require(HistoryRecordKeeper.local(directory: dir))
         try await keeper.save(records: [:])
-        let rec: LocalVolumeRecords = ["x": []]
+        let sample = SizeInfo(importantCapacity: 1, opportunisticCapacity: 1,
+                              totalCapacity: 2, timestamp: 1)
+        let rec: [String: VolumeHistory] = ["x": VolumeHistory.seeded(with: [sample])]
         try await keeper.save(records: rec)
         #expect(try await keeper.loadRecords().keys.sorted() == ["x"])
 
         let missing = dir.appendingPathComponent("nope")
-        let bad = try #require(NetworkVolumeRecordKeeper(directory: missing))
+        let bad = try #require(HistoryRecordKeeper.local(directory: missing))
         await #expect(throws: (any Error).self) { try await bad.save(records: [:]) }
 
         let ro = dir.appendingPathComponent("ro")
@@ -240,14 +256,16 @@ struct PreferencesTests {
         defer { try? FileManager.default.removeItem(at: dir) }
         let vm = ViewModel()
         vm.persistsToDisk = true
-        let keeper = try #require(LocalVolumeRecordKeeper(directory: dir))
+        let keeper = try #require(HistoryRecordKeeper.local(directory: dir))
         vm.localVolumeRecordKeeper = keeper
-        vm.networkVolumeRecordKeeper = NetworkVolumeRecordKeeper(directory: dir)
+        vm.networkVolumeRecordKeeper = HistoryRecordKeeper.network(directory: dir)
         var t = Date()
         vm.now = { t }
-        let rec: LocalVolumeRecords = ["x": []]
+        let sample = SizeInfo(importantCapacity: 1, opportunisticCapacity: 1,
+                              totalCapacity: 2, timestamp: 1)
+        let rec: [String: VolumeHistory] = ["x": VolumeHistory.seeded(with: [sample])]
         for _ in 0..<100 {
-            await vm.localRecordViewUpdate(records: rec, duration: 1)
+            await vm.localRecordViewUpdate(records: [:], histories: rec)
             t += 2
             await vm.flushSaves()
         }
@@ -343,18 +361,11 @@ struct PreferencesTests {
         await vm.flushPreferenceSaves()
         #expect(try readStored(file).localPollIntervalSeconds == 17)
 
-        // "Keep ... Minutes of Data": saves, and still reaches Manager
-        vm.preferences.maxDataAgeMinutes = 25
-        vm.sanitizePreferences()
-        vm.updateManager()
+        // the range picker: saved in preferences (decision 4528)
+        vm.preferences.historyRange = .days7
         vm.update()
         await vm.flushPreferenceSaves()
-        #expect(try readStored(file).maxDataAgeMinutes == 25)
-        for _ in 0..<100 {
-            if await vm.manager.dataAgeMinutes == 25 { break }
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-        #expect(await vm.manager.dataAgeMinutes == 25)
+        #expect(try readStored(file).historyRange == .days7)
 
         // "Say Warnings" and "Say Errors"
         vm.preferences.soundVoiceOnWarnings = false

@@ -47,23 +47,8 @@ struct SettingsView: View {
                   }
                 Text("Seconds")
             }
-
-            HStack {
-                Text("Keep")
-                TextField("\(viewModel.preferences.maxDataAgeMinutes)",
-                          value: $viewModel.preferences.maxDataAgeMinutes,
-                          format: .number)
-                  .onChange(of: viewModel.preferences.maxDataAgeMinutes) { _, value in
-                      viewModel.sanitizePreferences()
-                      viewModel.updateManager()
-                      viewModel.update()
-                  }
-
-                  .frame(maxWidth: 50)
-                Text("Minutes of Data")
-            }
         }
-    }    
+    }
 
     var networkVolumeSettings: some View {
         @Bindable var viewModel = viewModel

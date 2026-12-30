@@ -186,7 +186,9 @@ struct ChartRangeTests {
     /// same free space (so any plotted subset gives the same min and max).
     func volume(_ name: String, freeGB: Int, totalGB: Int, count: Int = 3) -> VolumeViewModel {
         let vm = VolumeViewModel(volume: .local(vol(name)), color: .purple, preferences: Preferences())
-        vm.sizes = (0..<count).map { size(freeGB: freeGB, totalGB: totalGB, at: 1_000 + Double($0)*60) }
+        let samples = (0..<count).map { size(freeGB: freeGB, totalGB: totalGB, at: 1_000 + Double($0)*60) }
+        vm.sizes = samples
+        if !samples.isEmpty { vm.history = VolumeHistory.seeded(with: samples) }
         vm.lastSize = vm.sizes.last
         return vm
     }

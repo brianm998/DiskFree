@@ -20,6 +20,7 @@ struct VolumeViewModelTests {
                              isInternal: true, isEjectable: false)
         let m = VolumeViewModel(volume: lv, color: .blue, preferences: prefs)
         m.sizes = samples
+        if !samples.isEmpty { m.history = VolumeHistory.seeded(with: samples) }
         m.lastSize = samples.last
         return m
     }
@@ -285,27 +286,29 @@ struct VolumeViewModelTests {
 
     @Test func sampleInsideOpenBucketLeavesChartSizesAlone() {
         let w = Self.width
-        var samples = (0..<20).map { sample(free: 100, used: 500, t: TimeInterval($0 * 4)) }
+        let samples = (0..<20).map { sample(free: 100, used: 500, t: TimeInterval($0 * 4)) }
         let m = model(samples)
         let before = m.chartSizes
         // same bucket as the last sample: floor(t / w) unchanged
         let last = samples.last!.timestamp
         let t = last + 1
         #expect(floor(t / w) == floor(last / w))
-        samples.append(sample(free: 90, used: 510, t: t))
-        m.sizes = samples
+        var h = m.history
+        h.appending(sample(free: 90, used: 510, t: t))
+        m.history = h
         #expect(m.chartSizes == before)
     }
 
     @Test func sampleCompletingABucketAddsOnePoint() {
         let w = Self.width
-        var samples = (0..<20).map { sample(free: 100, used: 500, t: TimeInterval($0 * 4)) }
+        let samples = (0..<20).map { sample(free: 100, used: 500, t: TimeInterval($0 * 4)) }
         let m = model(samples)
         let before = m.chartSizes.count
         // first sample of the next bucket completes the previous one
         let t = (floor(samples.last!.timestamp / w) + 1) * w
-        samples.append(sample(free: 90, used: 510, t: t))
-        m.sizes = samples
+        var h = m.history
+        h.appending(sample(free: 90, used: 510, t: t))
+        m.history = h
         #expect(m.chartSizes.count == before + 1)
     }
 
@@ -364,19 +367,34 @@ struct VolumeViewModelTests {
         #expect(Set(m.chartSizes.map(\.segment)) == [0, 1])
     }
 
-    @Test @MainActor func toolbarDurationStableWithinAMinute() {
+    @Test @MainActor func toolbarTextFollowsTheRange() {
         let vm = ViewModel(demo: true)
-        vm.volumeRecordsTimeDurationSeconds = 120
-        let text = vm.toolbarDurationText
-        #expect(text == "The last 2 minutes of free space")
-        for secs in [124.0, 128, 150, 179] {
-            vm.volumeRecordsTimeDurationSeconds = secs
-            #expect(vm.toolbarDurationText == text)
+        #expect(vm.toolbarDurationText == "The last hour of free space")
+        vm.preferences.historyRange = .hours24
+        #expect(vm.toolbarDurationText == "The last 24 hours of free space")
+        vm.preferences.historyRange = .days7
+        #expect(vm.toolbarDurationText == "The last 7 days of free space")
+        vm.preferences.historyRange = .days30
+        #expect(vm.toolbarDurationText == "The last 30 days of free space")
+    }
+
+    /// Every range gives at most `chartPointCap` points per line, from a
+    /// month of samples at the default 4 s cadence.
+    @Test func everyRangeGivesAtMostCapPointsPerLine() {
+        let m = model()
+        var h = VolumeHistory()
+        var t: TimeInterval = 0
+        let end: TimeInterval = 30 * 86_400
+        while t < end {
+            h.appending(sample(free: 100 + Int(t) % 50, used: 500, t: t))
+            t += 4
         }
-        vm.volumeRecordsTimeDurationSeconds = 181
-        #expect(vm.toolbarDurationText == "The last 3 minutes of free space")
-        vm.volumeRecordsTimeDurationSeconds = 30
-        #expect(vm.toolbarDurationText == "The last 30 seconds of free space")
+        m.history = h
+        for range in HistoryRange.allCases {
+            m.rangeSeconds = range.seconds
+            #expect(m.chartSizes.count <= VolumeViewModel.chartPointCap,
+                    "\(range.rawValue) range gave \(m.chartSizes.count) points")
+        }
     }
 
     @Test func cachedMinMaxMatchFullScan() {

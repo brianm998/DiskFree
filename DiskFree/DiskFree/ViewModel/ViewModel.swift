@@ -46,7 +46,6 @@ public final class ViewModel {
             let clean = preferences.sanitized()
             if clean.localPollIntervalSeconds != preferences.localPollIntervalSeconds
                 || clean.networkPollIntervalSeconds != preferences.networkPollIntervalSeconds
-                || clean.maxDataAgeMinutes != preferences.maxDataAgeMinutes
             {
                 preferences = clean
             }
@@ -57,8 +56,9 @@ public final class ViewModel {
     /// clamp preferences in place (call after the user edits a setting)
     func sanitizePreferences() { preferences = preferences.sanitized() }
 
-    /// keep every volume's low-space thresholds in step with preferences;
-    /// only assigns on change so unrelated edits don't invalidate volume views
+    /// keep every volume's low-space thresholds and chart range in step with
+    /// preferences; only assigns on change so unrelated edits don't invalidate
+    /// volume views
     private func pushThresholdsToVolumes() {
         let warning = preferences.lowSpaceWarningThresholdGigs
         let error = preferences.lowSpaceErrorThresholdGigs
@@ -69,35 +69,19 @@ public final class ViewModel {
         for v in localVolumes + networkVolumes {
             if v.lowSpaceWarningThresholdGigs != warning { v.lowSpaceWarningThresholdGigs = warning }
             if v.lowSpaceErrorThresholdGigs != error { v.lowSpaceErrorThresholdGigs = error }
-            v.retentionSeconds = preferences.maxDataAgeMinutes * 60
+            v.rangeSeconds = preferences.historyRange.seconds
             v.pollIntervalSeconds = v.isNetwork ? networkInterval : localInterval
         }
     }
-    
+
     var warningLocalVolumes: Set<String> = []
     var errorLocalVolumes: Set<String> = []
     var warningNetworkVolumes: Set<String> = []
     var errorNetworkVolumes: Set<String> = []
-    var volumeRecordsTimeDurationSeconds: TimeInterval = 0 {
-        didSet { updateToolbarDuration() }
-    }
 
-    /// Toolbar text; whole minutes (seconds under a minute), so it changes
-    /// once a minute rather than every poll.  Empty when there is no data.
-    private(set) var toolbarDurationText: String = ""
-
-    private func updateToolbarDuration() {
-        let secs = volumeRecordsTimeDurationSeconds
-        let text: String
-        if secs <= 0 {
-            text = ""
-        } else if secs < 60 {
-            text = "The last \(Int(secs)) seconds of free space"
-        } else {
-            text = "The last \(Int(secs / 60)) minutes of free space"
-        }
-        if text != toolbarDurationText { toolbarDurationText = text }
-    }
+    /// Toolbar text: the selected chart range, in sensible units
+    /// (decision 4528).
+    var toolbarDurationText: String { preferences.historyRange.toolbarText }
 
     private var cancellables: Set<AnyCancellable> = []
 
@@ -140,41 +124,40 @@ public final class ViewModel {
             let clean = loaded.sanitized()
             guard let self else { return }
             self.preferences = clean
-            await self.manager.set(maxDataAgeMinutes: clean.maxDataAgeMinutes)
         }
     }
 
     let manager = Manager()
 
     /// replaceable in tests (point them at a temporary directory)
-    var localVolumeRecordKeeper = LocalVolumeRecordKeeper()
-    var networkVolumeRecordKeeper = NetworkVolumeRecordKeeper()
+    var localVolumeRecordKeeper = HistoryRecordKeeper.local()
+    var networkVolumeRecordKeeper = HistoryRecordKeeper.network()
 
     /// records are written to disk at most this often while polling
     nonisolated static let recordSaveInterval: TimeInterval = 5 * 60
     /// clock for the save policy; replaceable in tests
     var now: () -> Date = { Date() }
     private var lastRecordSave: Date?
-    private var pendingLocalRecords: LocalVolumeRecords?
-    private var pendingNetworkRecords: NetworkVolumeRecords?
+    private var pendingLocalRecords: [String: VolumeHistory]?
+    private var pendingNetworkRecords: [String: VolumeHistory]?
     private var saveTask: Task<Void, Never>?
 
     /// Queue a save if the interval has passed (or `force`).  Superseded
     /// requests are dropped: only the newest records are written.
-    private func requestRecordSave(local: LocalVolumeRecords? = nil,
-                                   network: NetworkVolumeRecords? = nil,
+    private func requestRecordSave(local: [String: VolumeHistory]? = nil,
+                                   network: [String: VolumeHistory]? = nil,
                                    force: Bool = false)
     {
         guard persistsToDisk, !isDemo else { return }
-        if let local { newLocalVolumeSizes = local }
-        if let network { newNetworkVolumeSizes = network }
+        if let local { newLocalVolumeHistories = local }
+        if let network { newNetworkVolumeHistories = network }
         let t = now()
         if !force {
             if let last = lastRecordSave, t.timeIntervalSince(last) < Self.recordSaveInterval { return }
         }
         lastRecordSave = t
-        if !newLocalVolumeSizes.isEmpty { pendingLocalRecords = newLocalVolumeSizes }
-        if !newNetworkVolumeSizes.isEmpty { pendingNetworkRecords = newNetworkVolumeSizes }
+        if !newLocalVolumeHistories.isEmpty { pendingLocalRecords = newLocalVolumeHistories }
+        if !newNetworkVolumeHistories.isEmpty { pendingNetworkRecords = newNetworkVolumeHistories }
         if saveTask == nil { startSaveTask() }
     }
 
@@ -194,7 +177,7 @@ public final class ViewModel {
         }
     }
 
-    private func takePending() -> (LocalVolumeRecords?, NetworkVolumeRecords?)? {
+    private func takePending() -> ([String: VolumeHistory]?, [String: VolumeHistory]?)? {
         if pendingLocalRecords == nil && pendingNetworkRecords == nil { return nil }
         defer { pendingLocalRecords = nil; pendingNetworkRecords = nil }
         return (pendingLocalRecords, pendingNetworkRecords)
@@ -226,7 +209,7 @@ public final class ViewModel {
     /// with the defaults.
     func saveOnTermination() {
         guard persistsToDisk, !isDemo else { return }
-        let l = newLocalVolumeSizes, n = newNetworkVolumeSizes
+        let l = newLocalVolumeHistories, n = newNetworkVolumeHistories
         let lk = localVolumeRecordKeeper, nk = networkVolumeRecordKeeper
         let writePrefs = preferencesLoadCompleted
         let prefs = preferences, pm = preferenceManager
@@ -248,10 +231,11 @@ public final class ViewModel {
     }
 
     var preferenceManager = PreferenceManager()
-    
-    var newLocalVolumeSizes: LocalVolumeRecords = [:]
 
-    var newNetworkVolumeSizes: NetworkVolumeRecords = [:]
+    /// the tiered histories as of the last poll; what the record keepers write
+    var newLocalVolumeHistories: [String: VolumeHistory] = [:]
+
+    var newNetworkVolumeHistories: [String: VolumeHistory] = [:]
 
     func decreaseFontSize() {
         if preferences.legendFontSize > 4 { // XXX hardcoded minimum
@@ -332,14 +316,16 @@ public final class ViewModel {
             let missedPolls = await manager.networkShareMisses()
             reconcileNetworkShares(newNetworkVolumes, missedPolls: missedPolls)
 
-            await networkRecordViewUpdate(volumes: newNetworkVolumes,
-                                          records: sizeRecords)
-
             /*
              reconcile the existing network volumes with new ones
              create view models for new network volumes
              */
             reconcileNetworkVolumes(with: newNetworkVolumes, records: sizeRecords)
+
+            let histories = await manager.networkVolumeHistories()
+            await networkRecordViewUpdate(volumes: newNetworkVolumes,
+                                          records: sizeRecords,
+                                          histories: histories)
         } catch is CancellationError {
             return nil
         } catch {
@@ -616,19 +602,20 @@ public final class ViewModel {
 
     func networkRecordViewUpdate(volumes: [NetworkVolume],
                                          records: NetworkVolumeRecords,
+                                         histories: [String: VolumeHistory] = [:],
                                          shouldSave: Bool = true) async
     {
-        if shouldSave { requestRecordSave(network: records) }
-
+        if shouldSave { requestRecordSave(network: histories) }
 
         await MainActor.run {
-            self.newNetworkVolumeSizes = records
-            
             for volume in self.networkVolumes {
-                if let newSizes = self.newNetworkVolumeSizes[volume.volume.key] {
+                if let newSizes = records[volume.volume.key] {
                     let oldSize = volume.lastSize
                     volume.lastSize = newSizes.last
                     volume.sizes = newSizes
+                    if let history = histories[volume.volume.key] {
+                        volume.history = history
+                    }
                     checkSpaceAlerts(for: volume, oldSize: oldSize, newSize: newSizes.last)
                 }
             }
@@ -639,26 +626,24 @@ public final class ViewModel {
     }
 
     func localRecordViewUpdate(records: LocalVolumeRecords,
-                                       duration: TimeInterval,
+                                       histories: [String: VolumeHistory] = [:],
                                        shouldSave: Bool = true) async
     {
-
-        if shouldSave { requestRecordSave(local: records) }
+        if shouldSave { requestRecordSave(local: histories) }
 
         await MainActor.run {
-            self.newLocalVolumeSizes = records
-
-            self.volumeRecordsTimeDurationSeconds = duration
-            
             for volume in self.localVolumes {
 
-                if let newSizes = self.newLocalVolumeSizes[volume.volume.key] {
+                if let newSizes = records[volume.volume.key] {
 
                     let oldSize = volume.lastSize
                     let newSize = newSizes.last
-                    
+
                     volume.lastSize = newSize
                     volume.sizes = newSizes
+                    if let history = histories[volume.volume.key] {
+                        volume.history = history
+                    }
 
                     checkSpaceAlerts(for: volume, oldSize: oldSize, newSize: newSize)
 
@@ -766,10 +751,9 @@ public final class ViewModel {
     /// One local poll.  Returns the poll interval, or nil if cancelled.
     private func localPollOnce() async -> Int? {
         do {
-                    let records = try await self.manager.recordLocalVolumeSizes()
-            // time span of the records, computed off the main actor
-            let duration = Date().timeIntervalSince1970 - oldestTime(from: records)
-                    await self.localRecordViewUpdate(records: records, duration: duration)
+            let records = try await self.manager.recordLocalVolumeSizes()
+            let histories = await self.manager.localVolumeHistories()
+            await self.localRecordViewUpdate(records: records, histories: histories)
             // a probe hit the wrong volume (unclean eject): re-list now
             if await manager.takeRelistRequest() { await rediscoverLocalVolumes() }
         } catch is CancellationError {
@@ -877,12 +861,6 @@ public final class ViewModel {
         }
     }
 
-    func updateManager() {
-        Task.detached {
-          await self.manager.set(maxDataAgeMinutes: self.preferences.maxDataAgeMinutes)
-        }
-    }
-    
     func update() {
         savePreferences()
     }
