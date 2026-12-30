@@ -75,33 +75,53 @@ public struct Preferences: Codable, Sendable {
              lowSpaceErrorThresholdGigs, maxDataAgeMinutes
     }
 
-    /// Tolerant decoding: any missing key takes its default from init().
+    /// Tolerant decoding: any missing key takes its default from init(), and so
+    /// does any value that cannot be decoded — written by another version, say:
+    /// it is logged and the default takes its place instead of failing the file.
+    /// Only a file that is not a JSON object fails the whole decode.
     public init(from decoder: Decoder) throws {
         self.init()
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        localVolumesToShow = try c.decodeIfPresent(Set<String>.self, forKey: .localVolumesToShow) ?? localVolumesToShow
-        localVolumesHidden = try c.decodeIfPresent(Set<String>.self, forKey: .localVolumesHidden) ?? localVolumesHidden
-        networkVolumesHidden = try c.decodeIfPresent(Set<String>.self, forKey: .networkVolumesHidden) ?? networkVolumesHidden
-        if !c.contains(.localVolumesHidden), c.contains(.localVolumesToShow) {
-            legacyLocalVolumesToShow = localVolumesToShow
+
+        /// Decodes one key, falling back to `fallback` when the key is missing,
+        /// null or holds a value that cannot be decoded. An invalid value is
+        /// logged through `Log.persistence.error`; the decode never throws for one.
+        func tolerant<T: Decodable>(_ type: T.Type, _ key: CodingKeys, _ fallback: T) -> T {
+            do {
+                return try c.decodeIfPresent(type, forKey: key) ?? fallback
+            } catch {
+                Log.persistence.error("Preferences.json: \(key.stringValue, privacy: .public) has an invalid value, taking the default: \(error, privacy: .public)")
+                return fallback
+            }
         }
-        localPollIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .localPollIntervalSeconds) ?? localPollIntervalSeconds
-        networkVolumesToShow = try c.decodeIfPresent(Set<String>.self, forKey: .networkVolumesToShow) ?? networkVolumesToShow
-        networkPollIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .networkPollIntervalSeconds) ?? networkPollIntervalSeconds
-        showSettingsView = try c.decodeIfPresent(Bool.self, forKey: .showSettingsView) ?? showSettingsView
-        chartType = try c.decodeIfPresent(ChartType.self, forKey: .chartType) ?? chartType
-        showFreeSpace = try c.decodeIfPresent(Bool.self, forKey: .showFreeSpace) ?? showFreeSpace
-        showUsedSpace = try c.decodeIfPresent(Bool.self, forKey: .showUsedSpace) ?? showUsedSpace
-        soundVoiceOnWarnings = try c.decodeIfPresent(Bool.self, forKey: .soundVoiceOnWarnings) ?? soundVoiceOnWarnings
-        soundVoiceOnErrors = try c.decodeIfPresent(Bool.self, forKey: .soundVoiceOnErrors) ?? soundVoiceOnErrors
+
+        // decoded as an optional so the migration check below can tell a stored
+        // list from a missing, null or invalid one: a malformed list must not
+        // stand in for an empty one and hide every volume
+        let storedLocalVolumesToShow = tolerant(Set<String>?.self, .localVolumesToShow, nil)
+        localVolumesToShow = storedLocalVolumesToShow ?? localVolumesToShow
+        if !c.contains(.localVolumesHidden), let storedLocalVolumesToShow {
+            legacyLocalVolumesToShow = storedLocalVolumesToShow
+        }
+        localVolumesHidden = tolerant(Set<String>.self, .localVolumesHidden, localVolumesHidden)
+        networkVolumesHidden = tolerant(Set<String>.self, .networkVolumesHidden, networkVolumesHidden)
+        localPollIntervalSeconds = tolerant(Int.self, .localPollIntervalSeconds, localPollIntervalSeconds)
+        networkVolumesToShow = tolerant(Set<String>.self, .networkVolumesToShow, networkVolumesToShow)
+        networkPollIntervalSeconds = tolerant(Int.self, .networkPollIntervalSeconds, networkPollIntervalSeconds)
+        showSettingsView = tolerant(Bool.self, .showSettingsView, showSettingsView)
+        chartType = tolerant(ChartType.self, .chartType, chartType)
+        showFreeSpace = tolerant(Bool.self, .showFreeSpace, showFreeSpace)
+        showUsedSpace = tolerant(Bool.self, .showUsedSpace, showUsedSpace)
+        soundVoiceOnWarnings = tolerant(Bool.self, .soundVoiceOnWarnings, soundVoiceOnWarnings)
+        soundVoiceOnErrors = tolerant(Bool.self, .soundVoiceOnErrors, soundVoiceOnErrors)
         // older files stored a voice name here as a plain JSON string; it decodes
         // as-is and resolves to the installed voice when spoken
-        warningVoice = try c.decodeIfPresent(String.self, forKey: .warningVoice) ?? warningVoice
-        errorVoice = try c.decodeIfPresent(String.self, forKey: .errorVoice) ?? errorVoice
-        legendFontSize = try c.decodeIfPresent(CGFloat.self, forKey: .legendFontSize) ?? legendFontSize
-        lowSpaceWarningThresholdGigs = try c.decodeIfPresent(UInt.self, forKey: .lowSpaceWarningThresholdGigs) ?? lowSpaceWarningThresholdGigs
-        lowSpaceErrorThresholdGigs = try c.decodeIfPresent(UInt.self, forKey: .lowSpaceErrorThresholdGigs) ?? lowSpaceErrorThresholdGigs
-        maxDataAgeMinutes = try c.decodeIfPresent(TimeInterval.self, forKey: .maxDataAgeMinutes) ?? maxDataAgeMinutes
+        warningVoice = tolerant(String.self, .warningVoice, warningVoice)
+        errorVoice = tolerant(String.self, .errorVoice, errorVoice)
+        legendFontSize = tolerant(CGFloat.self, .legendFontSize, legendFontSize)
+        lowSpaceWarningThresholdGigs = tolerant(UInt.self, .lowSpaceWarningThresholdGigs, lowSpaceWarningThresholdGigs)
+        lowSpaceErrorThresholdGigs = tolerant(UInt.self, .lowSpaceErrorThresholdGigs, lowSpaceErrorThresholdGigs)
+        maxDataAgeMinutes = tolerant(TimeInterval.self, .maxDataAgeMinutes, maxDataAgeMinutes)
         self = sanitized()
     }
 }
