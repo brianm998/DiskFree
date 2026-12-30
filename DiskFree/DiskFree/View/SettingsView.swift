@@ -43,6 +43,7 @@ struct SettingsView: View {
                   .frame(maxWidth: 50)
                   .onChange(of: viewModel.preferences.localPollIntervalSeconds) { _, _ in
                       viewModel.sanitizePreferences()
+                      viewModel.update()
                   }
                 Text("Seconds")
             }
@@ -55,6 +56,7 @@ struct SettingsView: View {
                   .onChange(of: viewModel.preferences.maxDataAgeMinutes) { _, value in
                       viewModel.sanitizePreferences()
                       viewModel.updateManager()
+                      viewModel.update()
                   }
 
                   .frame(maxWidth: 50)
@@ -131,6 +133,9 @@ struct SettingsView: View {
                 Toggle(isOn: $viewModel.preferences.soundVoiceOnWarnings) {
                     Text("Say Warnings")
                 }
+                  .onChange(of: viewModel.preferences.soundVoiceOnWarnings) { _, _ in
+                      viewModel.update()
+                  }
 
                 HStack {
                     Text("Below")
@@ -160,6 +165,9 @@ struct SettingsView: View {
                 Toggle(isOn: $viewModel.preferences.soundVoiceOnErrors) {
                     Text("Say Errors")
                 }
+                  .onChange(of: viewModel.preferences.soundVoiceOnErrors) { _, _ in
+                      viewModel.update()
+                  }
                 HStack {
                     Text("Below")
                     TextField("\(viewModel.preferences.lowSpaceErrorThresholdGigs)",
