@@ -78,6 +78,89 @@ struct ViewModelPollingTests {
     }
 }
 
+/// Merging the mounted network shares into the view models, by mount path.
+@MainActor
+struct NetworkVolumeReconcileTests {
+    func makeModel() -> ViewModel {
+        let vm = ViewModel()
+        vm.persistsToDisk = false
+        return vm
+    }
+
+    func nv(user: String, mount: String = "/mnt/x") -> NetworkVolume {
+        NetworkVolume(username: user, remoteHost: "h", remotePath: "/p", localMount: mount, type: "smbfs")
+    }
+
+    func sizes(freeGB: Int, at seconds: TimeInterval) -> [SizeInfo] {
+        let gb = 1_000_000_000
+        return [SizeInfo(importantCapacity: freeGB*gb, opportunisticCapacity: freeGB*gb,
+                         totalCapacity: 1000*gb, timestamp: seconds)]
+    }
+
+    /// The username the first network view model was made with.
+    func user(of vm: VolumeViewModel) -> String? {
+        guard case .network(let v) = vm.volume else { return nil }
+        return v.username
+    }
+
+    /// A share remounted with another user is the same share: one view model,
+    /// the same id, and the new user.  Matching on the whole volume instead of
+    /// the key appends a second row that shows the same records.
+    @Test func remountWithAnotherUserKeepsTheSameVolumeModel() {
+        let vm = makeModel()
+        vm.reconcileNetworkVolumes(with: [nv(user: "a")], records: ["/mnt/x": sizes(freeGB: 100, at: 1)])
+        let first = vm.networkVolumes.first
+        #expect(first?.id != nil)
+
+        vm.reconcileNetworkVolumes(with: [nv(user: "b")], records: ["/mnt/x": sizes(freeGB: 200, at: 2)])
+
+        #expect(vm.networkVolumes.count == 1)
+        #expect(vm.networkVolumes.first?.id == first?.id)
+        #expect(user(of: vm.networkVolumes[0]) == "b")
+        // the records of the remounted share reach the kept view model
+        #expect(vm.networkVolumes[0].sizes.count == 1)
+        #expect(vm.networkVolumes[0].sizes.last?.gigsFree == 200)
+    }
+
+    /// An ordinary poll leaves the volume alone, so no view is invalidated.
+    @Test func anOrdinaryPollKeepsTheSameVolume() {
+        let vm = makeModel()
+        vm.reconcileNetworkVolumes(with: [nv(user: "a")], records: [:])
+        let volume = vm.networkVolumes[0].volume
+        vm.reconcileNetworkVolumes(with: [nv(user: "a")], records: [:])
+        #expect(vm.networkVolumes.count == 1)
+        #expect(vm.networkVolumes[0].volume == volume)
+    }
+
+    /// A share the user deselected stays deselected across a remount: the kept
+    /// view model is the one the Settings list is bound to.
+    @Test func deselectedShareStaysDeselectedAfterARemount() {
+        let vm = makeModel()
+        vm.preferences.networkVolumesHidden.insert("/mnt/x")
+        vm.reconcileNetworkVolumes(with: [nv(user: "a")], records: [:])
+        #expect(vm.networkVolumes.count == 1)
+        #expect(vm.networkVolumes[0].isSelected == false)
+
+        vm.reconcileNetworkVolumes(with: [nv(user: "b")], records: [:])
+
+        #expect(vm.networkVolumes.count == 1)
+        #expect(vm.networkVolumes[0].isSelected == false)
+    }
+
+    /// Two shares mounted at different paths are two rows.
+    @Test func sharesAtDifferentPathsAreTwoVolumeModels() {
+        let vm = makeModel()
+        let a = nv(user: "a", mount: "/mnt/a")
+        let b = nv(user: "b", mount: "/mnt/b")
+        vm.reconcileNetworkVolumes(with: [a, b], records: [:])
+        #expect(vm.networkVolumes.count == 2)
+        #expect(Set(vm.networkVolumes.map(\.volume.key)) == ["/mnt/a", "/mnt/b"])
+        // and again, unchanged
+        vm.reconcileNetworkVolumes(with: [a, b], records: [:])
+        #expect(vm.networkVolumes.count == 2)
+    }
+}
+
 /// The chart's Y axis when there is nothing to plot, and when there is.
 @MainActor
 struct ChartRangeTests {

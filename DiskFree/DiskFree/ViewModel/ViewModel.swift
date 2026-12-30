@@ -816,14 +816,19 @@ public final class ViewModel {
 
     /// Merge the manager's known shares into networkVolumes, by mount.  Like
     /// `reconcileLocalVolumes`, existing view models are kept with their
-    /// history and selection; new ones are appended selected from the hidden
-    /// set.  `missedPolls` (from `Manager.networkShareMisses()`) counts each
-    /// mount's consecutive polls without a sample: at
-    /// `networkShareMissLimit` or more the share is marked not connected, and
-    /// the first good sample puts it straight back.  A share the manager has
-    /// forgotten leaves the list; one that returns later gets a fresh view
-    /// model following the stored hidden/shown choice.  Returns whether
-    /// anything changed.
+    /// history and selection; a share remounted with another user, host or
+    /// protocol keeps its view model — so its id, selection, history and alert
+    /// state survive — and takes the new volume only when it really changed
+    /// (decision 4518), so an ordinary poll invalidates no views.  New shares
+    /// are appended selected from the hidden set.  This mirrors
+    /// `reconcileNetworkVolumes`, plus the not-connected state; the poll calls
+    /// this one.  `missedPolls` (from
+    /// `Manager.networkShareMisses()`) counts each mount's consecutive polls
+    /// without a sample: at `networkShareMissLimit` or more the share is
+    /// marked not connected, and the first good sample puts it straight back.
+    /// A share the manager has forgotten leaves the list; one that returns
+    /// later gets a fresh view model following the stored hidden/shown choice.
+    /// Returns whether anything changed.
     @discardableResult
     func reconcileNetworkShares(_ shares: [NetworkVolume],
                                 missedPolls: [String: Int] = [:],
@@ -839,6 +844,10 @@ public final class ViewModel {
         for share in shares {
             let mounted = (missedPolls[share.localMount] ?? 0) < Self.networkShareMissLimit
             if let existing = networkVolumes.first(where: { $0.volume.key == share.localMount }) {
+                if existing.volume != .network(share) {
+                    existing.volume = .network(share)
+                    changed = true
+                }
                 if existing.isMounted != mounted {
                     existing.isMounted = mounted
                     changed = true
@@ -860,6 +869,34 @@ public final class ViewModel {
             }
         }
         return changed
+    }
+
+    /// Merge the currently mounted network shares into networkVolumes, by key
+    /// (the mount path, which is also what the records and the hidden set use).
+    /// A share remounted with another user, host or protocol keeps its view model
+    /// — so its id, selection, history and alert state survive — and only its
+    /// volume is replaced, and only when it really changed, so an ordinary poll
+    /// does not invalidate the views.  Shares never seen before are appended.
+    func reconcileNetworkVolumes(with volumes: [NetworkVolume], records: NetworkVolumeRecords) {
+        for newVolume in volumes {
+            if let existing = networkVolumes.first(where: { $0.volume.key == newVolume.localMount }) {
+                if !(existing.volume == newVolume) {
+                    existing.volume = .network(newVolume)
+                }
+                if let sizes = records[newVolume.localMount] {
+                    existing.sizes = sizes
+                }
+            } else {
+                let viewModel = VolumeViewModel(volume: .network(newVolume),
+                                                color: .purple,
+                                                preferences: preferences)
+                viewModel.isSelected = !preferences.networkVolumesHidden.contains(newVolume.localMount)
+                if let sizes = records[newVolume.localMount] {
+                    viewModel.sizes = sizes
+                }
+                networkVolumes.append(viewModel)
+            }
+        }
     }
 
     func updateManager() {
