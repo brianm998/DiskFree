@@ -129,6 +129,75 @@ struct PreferencesTests {
         }
     }
 
+    /// A voice written by another version — any value that is not a JSON string,
+    /// a name the resolver will not recognise later — takes the default voice
+    /// instead of failing the whole file; the other stored settings survive.
+    @Test func unknownVoiceTakesDefaultAndKeepsOtherSettings() throws {
+        let json = Data("{\"warningVoice\": {\"id\": \"com.apple.speech.synthesis.voice.Nope\"}, \"legendFontSize\": 40}".utf8)
+        let p = try JSONDecoder().decode(Preferences.self, from: json)
+        #expect(p.warningVoice == "")
+        #expect(p.legendFontSize == 40)
+    }
+
+    /// A chart type written by a newer version ("radial") takes `.combined`
+    /// instead of failing the whole file; the other stored settings survive.
+    @Test func unknownChartTypeTakesDefaultAndKeepsOtherSettings() throws {
+        let json = Data("{\"localPollIntervalSeconds\": 9, \"chartType\": \"radial\"}".utf8)
+        let p = try JSONDecoder().decode(Preferences.self, from: json)
+        #expect(p.chartType == .combined)
+        #expect(p.localPollIntervalSeconds == 9)
+    }
+
+    /// Every encoded key, one at a time, holding a value of the wrong JSON type:
+    /// that key takes its default and every other key keeps its stored value.
+    @Test func wrongTypeForAnyKeyTakesDefaultAndKeepsTheOthers() throws {
+        var full = Preferences()
+        full.localVolumesToShow = ["/a"]
+        full.networkVolumesToShow = ["/n"]
+        full.localPollIntervalSeconds = 11
+        full.networkPollIntervalSeconds = 22
+        full.showSettingsView = true
+        full.chartType = .separate
+        full.showFreeSpace = false
+        full.showUsedSpace = true
+        full.soundVoiceOnWarnings = false
+        full.soundVoiceOnErrors = false
+        full.warningVoice = "Ellen"
+        full.errorVoice = "Bad"
+        full.legendFontSize = 13
+        full.lowSpaceWarningThresholdGigs = 7
+        full.lowSpaceErrorThresholdGigs = 3
+        full.maxDataAgeMinutes = 99
+        let data = try JSONEncoder().encode(full)
+        let obj = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        let defaults = try JSONSerialization.jsonObject(with: JSONEncoder().encode(Preferences())) as! [String: Any]
+        #expect(obj.count >= 16)
+        for key in obj.keys {
+            var broken = obj
+            // a JSON object is the wrong type for every value this file stores
+            broken[key] = ["notAValue": 0]
+            let d = try JSONSerialization.data(withJSONObject: broken)
+            let q = try JSONDecoder().decode(Preferences.self, from: d)
+            let qo = try JSONSerialization.jsonObject(with: JSONEncoder().encode(q)) as! [String: Any]
+            for other in obj.keys {
+                let expected = other == key ? defaults[other]! : obj[other]!
+                #expect(NSDictionary(dictionary: [other: qo[other]!]).isEqual(to: [other: expected]),
+                        "replacing \(key) with a wrong type: \(other)")
+            }
+        }
+    }
+
+    /// A stored `localVolumesToShow` that cannot be decoded must not stand in for
+    /// an empty list: without `localVolumesHidden` the migration flag stays nil,
+    /// so the first discovery does not hide every volume.
+    @Test func malformedLegacyShowListLeavesMigrationNil() throws {
+        let json = Data("{\"localVolumesToShow\": \"not-a-list\", \"localPollIntervalSeconds\": 9}".utf8)
+        let p = try JSONDecoder().decode(Preferences.self, from: json)
+        #expect(p.legacyLocalVolumesToShow == nil)
+        #expect(p.localVolumesToShow.isEmpty)
+        #expect(p.localPollIntervalSeconds == 9)
+    }
+
     @Test func outOfRangeValuesAreClamped() throws {
         for (raw, local, net, age) in [(0, 1, 5, 1.0), (-5, 1, 5, 1.0), (100000, 3600, 3600, 1440.0)] {
             let json = "{\"localPollIntervalSeconds\": \(raw), \"networkPollIntervalSeconds\": \(raw), \"maxDataAgeMinutes\": \(raw)}"
