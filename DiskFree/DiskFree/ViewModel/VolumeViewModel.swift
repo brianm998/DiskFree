@@ -225,10 +225,16 @@ class VolumeViewModel: Identifiable,
         var out: [ChartPoint] = [ChartPoint(size: first, segment: 0)]
         var segment = 0
         var prev = first
+        /// spacing of the previous pair of raw samples, so a change of poll
+        /// cadence doesn't read as a gap: history recorded at a longer interval
+        /// stays in one segment when the interval is shortened
+        var prevSpacing: TimeInterval?
         var pending = out[0]          // last sample seen in pendingBucket
         var pendingBucket = (first.timestamp / width).rounded(.down)
         for s in sizes.dropFirst() {
-            if s.timestamp - prev.timestamp > gap { segment += 1 }
+            let spacing = s.timestamp - prev.timestamp
+            if spacing > gap, spacing > (prevSpacing ?? 0) * 3 { segment += 1 }
+            prevSpacing = spacing
             prev = s
             let bucket = (s.timestamp / width).rounded(.down)
             if bucket != pendingBucket {
@@ -330,8 +336,11 @@ class VolumeViewModel: Identifiable,
                   lowSpaceWarningThresholdGigs: preferences.lowSpaceWarningThresholdGigs,
                   lowSpaceErrorThresholdGigs: preferences.lowSpaceErrorThresholdGigs)
         self.retentionSeconds = preferences.maxDataAgeMinutes * 60
-        if case .network = volume {
-            self.pollIntervalSeconds = TimeInterval(preferences.networkPollIntervalSeconds)
+        switch volume {
+        case .network:
+            self.pollIntervalSeconds = TimeInterval(ViewModel.effectiveNetworkInterval(preferences.networkPollIntervalSeconds))
+        case .local:
+            self.pollIntervalSeconds = TimeInterval(ViewModel.effectiveLocalInterval(preferences.localPollIntervalSeconds))
         }
     }
 

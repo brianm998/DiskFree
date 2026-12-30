@@ -204,6 +204,50 @@ struct VolumeViewModelTests {
         #expect(Set(ok.chartSizes.map(\.segment)) == [0])
     }
 
+    @Test func localVolumeFollowsLocalPollInterval() {
+        // "Check Every" of 30 s must reach local volumes, or every sample at
+        // that cadence counts as a gap and the lines vanish
+        var prefs = Preferences()
+        prefs.localPollIntervalSeconds = 30
+        let samples = (0..<100).map { sample(free: 100, used: 500, t: TimeInterval($0 * 30)) }
+        let m = model(samples, prefs: prefs)
+        #expect(Set(m.chartSizes.map(\.segment)) == [0])
+    }
+
+    @Test @MainActor func changingLocalIntervalReachesExistingVolumes() {
+        let vm = ViewModel(demo: true)
+        let local = model([sample(free: 100, used: 500)])
+        let nv = NetworkVolume(username: "u", remoteHost: "host", remotePath: "/share",
+                               localMount: "/Volumes/n", type: "smbfs")
+        let network = VolumeViewModel(volume: nv, color: .purple, preferences: vm.preferences)
+        vm.localVolumes = [local]
+        vm.networkVolumes = [network]
+        var p = vm.preferences
+        p.localPollIntervalSeconds = 45
+        vm.preferences = p
+        #expect(local.pollIntervalSeconds == 45)
+        // network volumes keep the network interval (default 30 s)
+        #expect(network.pollIntervalSeconds == 30)
+    }
+
+    @Test func cadenceChangeDoesNotBreakUpHistory() {
+        // history recorded at 30 s, then the interval drops to 4 s: the
+        // change of cadence is not a gap
+        var samples: [SizeInfo] = []
+        var t: TimeInterval = 0
+        for _ in 0..<20 { samples.append(sample(free: 100, used: 500, t: t)); t += 30 }
+        for _ in 0..<20 { samples.append(sample(free: 100, used: 500, t: t)); t += 4 }
+        let m = model(samples)   // default poll interval: 4 s
+        #expect(Set(m.chartSizes.map(\.segment)).count <= 2)
+    }
+
+    @Test func hourLongGapStillSplitsSegments() {
+        let near = (0..<10).map { sample(free: 100, used: 500, t: TimeInterval($0 * 4)) }
+        let far = (0..<10).map { sample(free: 100, used: 500, t: 3600 + TimeInterval($0 * 4)) }
+        let m = model(near + far)
+        #expect(Set(m.chartSizes.map(\.segment)) == [0, 1])
+    }
+
     @Test @MainActor func toolbarDurationStableWithinAMinute() {
         let vm = ViewModel(demo: true)
         vm.volumeRecordsTimeDurationSeconds = 120
