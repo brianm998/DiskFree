@@ -28,8 +28,8 @@ struct CombinedChartLegendItemView: View {
         }
     }
     
-    // size helpers: independent of direction / shouldShowChange so the
-    // legend grid columns never resize
+    // size helpers: independent of the rate so the legend grid columns never
+    // resize (task 150)
     static func arrowSize(fontSize: Double) -> Double {
         fontSize * 0.65
     }
@@ -38,36 +38,48 @@ struct CombinedChartLegendItemView: View {
         fontSize / 2.5
     }
 
-    // wide enough for four digits plus "mb/s" at the rate font size
+    // wide enough for four digits plus "MB/s" at the rate font size
     static func rateColumnWidth(fontSize: Double) -> Double {
         rateFontSize(fontSize: fontSize) * 5.0
     }
 
+    /// shown, but invisible, when there is no rate: same width as the real text
+    static let placeholderNumber = "0000"
+    static let placeholderUnit = "MB/s"
+
+    // the one calculation behind the number, the unit and the arrow
+    var rate: VolumeViewModel.ChangeRate? {
+        volumeView.changeRate
+    }
+
     var changeColor: Color {
-        volumeView.direction == .down ? .red : .green
+        rate?.direction == .down ? .red : .green
     }
 
     var showsChange: Bool {
-        volumeView.shouldShowChange && volumeView.direction != .equal
+        rate != nil
     }
 
     var changeArrow: some View {
         let size = Self.arrowSize(fontSize: legendFontSize)
-        return Image(systemName: volumeView.direction == .down ? "arrow.down" : "arrow.up")
+        let isDown = rate?.direction == .down
+        return Image(systemName: isDown ? "arrow.down" : "arrow.up")
           .resizable()
           .aspectRatio(contentMode: .fit)
           .foregroundColor(changeColor)
-          .opacity(showsChange ? (volumeView.direction == .down ? 0.7 : 1) : 0)
+          .opacity(showsChange ? (isDown ? 0.7 : 1) : 0)
           .frame(width: size, height: size)
     }
 
     var volumeChange: some View {
         let fs = legendFontSize
         let font = Font.system(size: Self.rateFontSize(fontSize: fs)).monospacedDigit()
+        // the placeholder keeps the column the same width when there is no rate
+        let text = rate?.numberAndUnit
         return VStack(alignment: .leading) {
-            Text(showsChange ? volumeView.change : "0000")
+            Text(showsChange ? (text?.number ?? Self.placeholderNumber) : Self.placeholderNumber)
               .font(font)
-            Text(showsChange ? volumeView.change2 : "mb/s")
+            Text(showsChange ? (text?.unit ?? Self.placeholderUnit) : Self.placeholderUnit)
               .font(font)
         }
           .foregroundColor(changeColor)

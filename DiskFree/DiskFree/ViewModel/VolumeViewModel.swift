@@ -49,123 +49,6 @@ class VolumeViewModel: Identifiable,
         lhs.volume < rhs.volume
     }
   
-    func changeAmount(for old: SizeInfo, and new: SizeInfo) -> Double { // kb/sed
-        let diffInKB = abs(Int(new.freeSize_k) - Int(old.freeSize_k))
-        let timeDiff = abs(new.timestamp - old.timestamp)
-        return Double(diffInKB)/timeDiff
-    }
-    
-    func changeString(for old: SizeInfo, and new: SizeInfo) -> String {
-
-        let kbPerSec = changeAmount(for: old, and: new)
-        
-/*        if kbPerSec < 1024 {
-            return String(format: "%.0fkb/s", kbPerSec)
-        } else*/ if kbPerSec < 1024*1024 {
-            return String(format: "%.0f", kbPerSec/1024)
-        } else {
-            return String(format: "%.1f", kbPerSec/(1024*1024))
-        }
-    }
-
-    var shouldShowChange: Bool {
-        if self.sizes.count > 2 {
-            let old = self.sizes[self.sizes.count-3]
-            let new = self.sizes[self.sizes.count-1]
-
-
-            return changeAmount(for: old, and: new) > 1024
-            
-            
-        } else if self.sizes.count > 1 {
-            let old = self.sizes[self.sizes.count-2]
-            let new = self.sizes[self.sizes.count-1]
-
-            return changeAmount(for: old, and: new) > 1024
-        } else {
-            return false
-        }
-    }
-    
-    var change: String {
-        if self.sizes.count > 2 {
-            let old = self.sizes[self.sizes.count-3]
-            let new = self.sizes[self.sizes.count-1]
-
-          return changeString(for: old, and: new)
-            
-            
-        } else if self.sizes.count > 1 {
-            let old = self.sizes[self.sizes.count-2]
-            let new = self.sizes[self.sizes.count-1]
-
-          return changeString(for: old, and: new)
-        } else {
-            return ""
-        }
-    }
-    
-    func changeString2(for old: SizeInfo, and new: SizeInfo) -> String {
-        let diffInKB = abs(Int(new.freeSize_k) - Int(old.freeSize_k))
-        let timeDiff = abs(new.timestamp - old.timestamp)
-        let kbPerSec = Double(diffInKB)/timeDiff
-
-/*        if kbPerSec < 1024 {
-            return String(format: "%.0fkb/s", kbPerSec)
-        } else*/ if kbPerSec < 1024*1024 {
-            return String(format: "mb/s")
-        } else {
-            return String(format: "gb/s")
-        }
-    }
-    
-    var change2: String {
-        if self.sizes.count > 2 {
-            let old = self.sizes[self.sizes.count-3]
-            let new = self.sizes[self.sizes.count-1]
-
-          return changeString2(for: old, and: new)
-            
-            
-        } else if self.sizes.count > 1 {
-            let old = self.sizes[self.sizes.count-2]
-            let new = self.sizes[self.sizes.count-1]
-
-          return changeString2(for: old, and: new)
-        } else {
-            return ""
-        }
-    }
-    
-    var direction: Direction {
-        if self.sizes.count > 2 {
-            let old = self.sizes[self.sizes.count-3]
-            let new = self.sizes[self.sizes.count-1]
-
-            if old.freeSize_k == new.freeSize_k {
-                return .equal
-            } else if old.freeSize_k < new.freeSize_k {
-                return .up
-            } else  {
-                return .down
-            }
-            
-        } else if self.sizes.count > 1 {
-            let old = self.sizes[self.sizes.count-2]
-            let new = self.sizes[self.sizes.count-1]
-
-            if old.freeSize_k == new.freeSize_k {
-                return .equal
-            } else if old.freeSize_k < new.freeSize_k {
-                return .up
-            } else  {
-                return .down
-            }
-        } else {
-            return .equal
-        }
-    }
-    
     var isMostEmpty = false
     var isMostFull = false
 
@@ -195,6 +78,84 @@ class VolumeViewModel: Identifiable,
         var date: Date { Date(timeIntervalSince1970: size.timestamp) }
         var gigsFree: UInt { size.gigsFree }
         var gigsUsed: UInt { size.gigsUsed }
+    }
+
+    /// How fast free space is changing right now.  `nil` means there is no
+    /// meaningful recent rate, and the legend shows nothing.
+    struct ChangeRate: Equatable {
+        let direction: Direction
+        /// bytes per second, in decimal units, always positive
+        let bytesPerSecond: Double
+
+        /// The number and its unit, chosen together so they cannot disagree.
+        /// Decimal units, the way Finder counts sizes (task 866).
+        var numberAndUnit: (number: String, unit: String) {
+            if bytesPerSecond >= Self.oneGigaPerSecond {
+                return (String(format: "%.1f", bytesPerSecond / Self.oneGigaPerSecond), "GB/s")
+            }
+            return (String(format: "%.0f", bytesPerSecond / Self.oneMegaPerSecond), "MB/s")
+        }
+
+        static let oneMegaPerSecond: Double = 1_000_000
+        static let oneGigaPerSecond: Double = 1_000_000_000
+    }
+
+    /// Rates at or below this are not shown: it was 1024 KB/s before decimal
+    /// units, about 1 MB/s, so the legend keeps its present threshold.
+    static let minimumDisplayedRateBytesPerSecond: Double = 1_000_000
+
+    /// The time between two consecutive samples reads as a gap — the app was
+    /// not sampling — when it is more than 3 poll intervals, and (when there
+    /// is a previous spacing) more than 3 times that one, so a change of poll
+    /// cadence is not a gap.  Decision 4512; the chart line uses the same rule.
+    static func isGap(_ spacing: TimeInterval, previousSpacing: TimeInterval?,
+                      pollInterval: TimeInterval) -> Bool {
+        spacing > pollInterval * 3 && spacing > (previousSpacing ?? 0) * 3
+    }
+
+    /// The current rate of change of free space, or nil when there is no
+    /// meaningful recent one: fewer than two samples, no pair of samples that
+    /// does not span a gap, equal timestamps, or a rate at or below the display
+    /// threshold.  When the last three samples are contiguous the rate is taken
+    /// over the two-samples-back window, which smooths jitter.
+    static func currentChangeRate(_ sizes: [SizeInfo], pollInterval: TimeInterval) -> ChangeRate? {
+        guard sizes.count >= 2, let new = sizes.last else { return nil }
+
+        // spacing of the last pair, then of the pair before it, then before that
+        let lastSpacing = new.timestamp - sizes[sizes.count - 2].timestamp
+        let prevSpacing: TimeInterval? = sizes.count >= 3
+            ? sizes[sizes.count - 2].timestamp - sizes[sizes.count - 3].timestamp
+            : nil
+        let beforePrevSpacing: TimeInterval? = sizes.count >= 4
+            ? sizes[sizes.count - 3].timestamp - sizes[sizes.count - 4].timestamp
+            : nil
+
+        // the two-samples-back window, but only when it is one continuous stretch
+        var compared: SizeInfo?
+        if sizes.count >= 3, let olderSpacing = prevSpacing,
+           !Self.isGap(lastSpacing, previousSpacing: olderSpacing, pollInterval: pollInterval),
+           !Self.isGap(olderSpacing, previousSpacing: beforePrevSpacing, pollInterval: pollInterval) {
+            compared = sizes[sizes.count - 3]
+        } else if !Self.isGap(lastSpacing, previousSpacing: prevSpacing, pollInterval: pollInterval) {
+            compared = sizes[sizes.count - 2]
+        }
+        guard let old = compared else { return nil }
+
+        let timeDiff = new.timestamp - old.timestamp
+        guard timeDiff > 0 else { return nil }
+
+        // bytes, not freeSize_k, which truncates
+        let change = new.importantCapacity - old.importantCapacity
+        let rate = abs(Double(change)) / timeDiff
+        guard rate > Self.minimumDisplayedRateBytesPerSecond else { return nil }
+
+        let direction: Direction = change > 0 ? .up : (change < 0 ? .down : .equal)
+        return ChangeRate(direction: direction, bytesPerSecond: rate)
+    }
+
+    /// The rate shown beside this volume, or nil for nothing
+    var changeRate: ChangeRate? {
+        Self.currentChangeRate(sizes, pollInterval: pollIntervalSeconds)
     }
 
     /// the width of the chart's time range (preferences.historyRange,
@@ -259,7 +220,9 @@ class VolumeViewModel: Identifiable,
                 && e.expectedSpacing <= pollInterval
             let gap: Bool
             if rawPair {
-                gap = spacing > 3 * pollInterval && spacing > 3 * (prevSpacing ?? 0)
+                // the rule of decision 4512, the same one the legend uses
+                gap = Self.isGap(spacing, previousSpacing: prevSpacing,
+                                 pollInterval: pollInterval)
             } else {
                 gap = spacing > 1.5 * max(prev.expectedSpacing, e.expectedSpacing)
             }

@@ -114,11 +114,13 @@ struct HistoryRecordKeeperTests {
         let dir = try tempDir()
         let ro = dir.appendingPathComponent("ro")
         try FileManager.default.createDirectory(at: ro, withIntermediateDirectories: true)
-        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: ro.path)
-        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: ro.path) }
         let keeper = try #require(HistoryRecordKeeper.local(directory: ro))
         try writeJSON(["/mnt/x": [sample(10), sample(14)]],
                       to: URL(fileURLWithPath: keeper.legacyFilename))
+        // the directory becomes unwritable: the save that would persist the
+        // migration fails, and nothing is destroyed
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: ro.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: ro.path) }
 
         // the load migrates in memory; the save that would persist it fails
         let migrated = try await keeper.loadRecords()

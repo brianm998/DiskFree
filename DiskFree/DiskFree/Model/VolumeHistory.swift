@@ -60,8 +60,15 @@ public enum HistoryRange: String, Codable, Sendable, CaseIterable, Identifiable 
         }
     }
 
-    /// toolbar text, in sensible units
-    public var toolbarText: String { "The last \(label) of free space" }
+    /// toolbar text, in sensible units: "The last hour", not "The last 1 hour"
+    public var toolbarText: String {
+        switch self {
+        case .hour1: "The last hour of free space"
+        case .hours24: "The last 24 hours of free space"
+        case .days7: "The last 7 days of free space"
+        case .days30: "The last 30 days of free space"
+        }
+    }
 }
 
 /// One summarised time bucket of free-space samples.  Cells are

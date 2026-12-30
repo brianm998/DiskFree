@@ -126,7 +126,8 @@ struct VolumeHistoryTests {
         var samples: [SizeInfo] = []
         var t: TimeInterval = 213_604
         while t < 296_400 {
-            if t != missing { samples.append(s(500, t)) }
+            let inMissingCell = t >= missing && t < missing + 60
+            if !inMissingCell { samples.append(s(500, t)) }
             t += 4
         }
         let h = VolumeHistory.seeded(with: samples)
