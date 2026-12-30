@@ -121,6 +121,11 @@ public final class ViewModel {
     /// first network reconcile await it so the saved choices are in place first.
     private(set) var preferencesLoaded: Task<Void, Never>?
 
+    /// True once the stored preferences have been read (or found to be missing).
+    /// Nothing is written to disk before then: an early save or quit would
+    /// overwrite the user's file with the defaults.
+    private var preferencesLoadCompleted = false
+
     init(preferenceLoader: PreferenceLoader? = nil) {
         self.isDemo = false
         Speaker.warmVoiceCache()
@@ -130,6 +135,7 @@ public final class ViewModel {
             return await preferenceManager?.getPreferences()
         }
         preferencesLoaded = Task { [weak self] in
+            defer { self?.preferencesLoadCompleted = true }
             guard let loaded = await loader() else { return }
             let clean = loaded.sanitized()
             guard let self else { return }
@@ -206,25 +212,42 @@ public final class ViewModel {
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main)
         { [weak self] _ in
-            MainActor.assumeIsolated { self?.writeRecordsSynchronously() }
+            MainActor.assumeIsolated { self?.saveOnTermination() }
         }
     }
 
-    /// Blocking final write; the process may exit right after this returns.
-    private func writeRecordsSynchronously() {
-        guard persistsToDisk else { return }
+    /// How long the final write may take before the process exits without it.
+    nonisolated static let terminationSaveTimeout: TimeInterval = 5
+
+    /// Blocking final write of the latest preferences and volume records; the
+    /// process may exit right after this returns.  Preferences go first, so the
+    /// bounded wait below is spent on them.  Nothing is written before the stored
+    /// preferences have loaded: a quit that early would replace the user's file
+    /// with the defaults.
+    func saveOnTermination() {
+        guard persistsToDisk, !isDemo else { return }
         let l = newLocalVolumeSizes, n = newNetworkVolumeSizes
         let lk = localVolumeRecordKeeper, nk = networkVolumeRecordKeeper
+        let writePrefs = preferencesLoadCompleted
+        let prefs = preferences, pm = preferenceManager
         let done = DispatchSemaphore(value: 0)
         Task.detached {
+            if writePrefs, let pm {
+                do {
+                    await pm.set(preferences: prefs)
+                    try await pm.writePreferences()
+                } catch {
+                    Log.persistence.error("error saving preferences: \(error, privacy: .public)")
+                }
+            }
             if !l.isEmpty { try? await lk?.save(records: l) }
             if !n.isEmpty { try? await nk?.save(records: n) }
             done.signal()
         }
-        _ = done.wait(timeout: .now() + 5)
+        _ = done.wait(timeout: .now() + Self.terminationSaveTimeout)
     }
-    
-    let preferenceManager = PreferenceManager()
+
+    var preferenceManager = PreferenceManager()
     
     var newLocalVolumeSizes: LocalVolumeRecords = [:]
 
@@ -826,17 +849,40 @@ public final class ViewModel {
         savePreferences()
     }
 
+    private var pendingPreferenceSave = false
+    private var preferenceSaveTask: Task<Void, Never>?
+
+    /// Queue a save of the current preferences.  Changes are coalesced: one
+    /// writer runs at a time and each pass writes the preferences as they are
+    /// then, so the newest change is the last one on disk however quickly they
+    /// arrive.  The writer waits for the stored preferences to load first, so an
+    /// early save cannot replace the user's file with the defaults.
     func savePreferences() {
         if isDemo || !persistsToDisk { return }
-        let prefsToSave = self.preferences
-        Task.detached {
-            do {
-              await self.preferenceManager?.set(preferences: prefsToSave)
-                try await self.preferenceManager?.writePreferences()
-            } catch {
-                Log.persistence.error("error saving preferences: \(error, privacy: .public)")
+        pendingPreferenceSave = true
+        if preferenceSaveTask == nil { startPreferenceSaveTask() }
+    }
+
+    private func startPreferenceSaveTask() {
+        preferenceSaveTask = Task { [weak self] in
+            while let self {
+                await self.preferencesLoaded?.value
+                // nothing is written before the stored preferences have loaded
+                guard self.preferencesLoadCompleted, self.pendingPreferenceSave else { break }
+                let prefsToSave = self.preferences
+                self.pendingPreferenceSave = false
+                do {
+                    await self.preferenceManager?.set(preferences: prefsToSave)
+                    try await self.preferenceManager?.writePreferences()
+                } catch {
+                    Log.persistence.error("error saving preferences: \(error, privacy: .public)")
+                }
             }
+            self?.preferenceSaveTask = nil
         }
     }
+
+    /// Wait for any queued preference save to finish (tests).
+    func flushPreferenceSaves() async { await preferenceSaveTask?.value }
 }
 

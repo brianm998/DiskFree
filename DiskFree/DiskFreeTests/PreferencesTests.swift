@@ -136,6 +136,180 @@ struct PreferencesTests {
         #expect(await keeper.saveCount == 2)
     }
 
+    /// A `ViewModel` whose preferences live in `directory`.  The default loader
+    /// captures the manager built over the real Documents folder, so the test
+    /// passes one of its own.  `loadDelayNanoseconds` slows the load down so a
+    /// test can act before the stored preferences have arrived.
+    @MainActor
+    private func viewModelOver(directory: URL,
+                               loadDelayNanoseconds: UInt64 = 0) throws -> (ViewModel, PreferenceManager)
+    {
+        let manager = try #require(PreferenceManager(directory: directory))
+        let vm = ViewModel(preferenceLoader: {
+            if loadDelayNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: loadDelayNanoseconds)
+            }
+            try? await manager.loadPreferences()
+            return await manager.getPreferences()
+        })
+        vm.preferenceManager = manager
+        vm.persistsToDisk = true
+        return (vm, manager)
+    }
+
+    /// A fresh temporary directory for one preferences file, with its `Preferences.json`.
+    private func preferencesDirectory() throws -> (URL, URL) {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return (dir, dir.appendingPathComponent("Preferences.json"))
+    }
+
+    private func readStored(_ file: URL) throws -> Preferences {
+        try JSONDecoder().decode(Preferences.self, from: Data(contentsOf: file))
+    }
+
+    @MainActor @Test func rapidChangesLeaveTheLastOneOnDisk() async throws {
+        let (dir, file) = try preferencesDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (vm, manager) = try viewModelOver(directory: dir)
+        var initial = Preferences()
+        initial.localPollIntervalSeconds = 11
+        try await manager.set(preferences: initial)
+        try await manager.writePreferences()
+        await vm.preferencesLoaded?.value
+
+        // a burst with the writer never running between the changes: they coalesce
+        for i in 1...50 {
+            vm.preferences.lowSpaceWarningThresholdGigs = UInt(i)
+            vm.preferences.lowSpaceErrorThresholdGigs = UInt(i)
+            vm.savePreferences()
+        }
+        await vm.flushPreferenceSaves()
+        #expect(try readStored(file).lowSpaceWarningThresholdGigs == 50)
+        #expect(try readStored(file).lowSpaceErrorThresholdGigs == 50)
+
+        // a burst with the writer running between the changes: the newest still wins
+        for i in 51...100 {
+            vm.preferences.lowSpaceWarningThresholdGigs = UInt(i)
+            vm.savePreferences()
+            await Task.yield()
+        }
+        await vm.flushPreferenceSaves()
+        let written = try readStored(file)
+        #expect(written.lowSpaceWarningThresholdGigs == 100)
+        #expect(written.lowSpaceErrorThresholdGigs == 50)
+        #expect(written.localPollIntervalSeconds == 11)
+
+        // the writer takes the preferences as they are when it runs, not the
+        // snapshot the change was queued with, so no older value can land last
+        vm.preferences.lowSpaceWarningThresholdGigs = 200
+        vm.savePreferences()
+        vm.preferences.lowSpaceWarningThresholdGigs = 201
+        await vm.flushPreferenceSaves()
+        #expect(try readStored(file).lowSpaceWarningThresholdGigs == 201)
+    }
+
+    @MainActor @Test func eachSettingChangeSaves() async throws {
+        let (dir, file) = try preferencesDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (vm, _) = try viewModelOver(directory: dir)
+        await vm.preferencesLoaded?.value
+
+        // "Check Every": the field clamps, then saves
+        vm.preferences.localPollIntervalSeconds = 17
+        vm.sanitizePreferences()
+        vm.update()
+        await vm.flushPreferenceSaves()
+        #expect(try readStored(file).localPollIntervalSeconds == 17)
+
+        // "Keep ... Minutes of Data": saves, and still reaches Manager
+        vm.preferences.maxDataAgeMinutes = 25
+        vm.sanitizePreferences()
+        vm.updateManager()
+        vm.update()
+        await vm.flushPreferenceSaves()
+        #expect(try readStored(file).maxDataAgeMinutes == 25)
+        for _ in 0..<100 {
+            if await vm.manager.dataAgeMinutes == 25 { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(await vm.manager.dataAgeMinutes == 25)
+
+        // "Say Warnings" and "Say Errors"
+        vm.preferences.soundVoiceOnWarnings = false
+        vm.update()
+        await vm.flushPreferenceSaves()
+        #expect(try readStored(file).soundVoiceOnWarnings == false)
+        vm.preferences.soundVoiceOnErrors = false
+        vm.update()
+        await vm.flushPreferenceSaves()
+        #expect(try readStored(file).soundVoiceOnErrors == false)
+        // the earlier values are still there
+        #expect(try readStored(file).localPollIntervalSeconds == 17)
+    }
+
+    @MainActor @Test func terminationWritesLatestPreferences() async throws {
+        let (dir, file) = try preferencesDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (vm, manager) = try viewModelOver(directory: dir)
+        var loaded = Preferences()
+        loaded.localPollIntervalSeconds = 11
+        try await manager.set(preferences: loaded)
+        try await manager.writePreferences()
+        await vm.preferencesLoaded?.value
+        #expect(vm.preferences.localPollIntervalSeconds == 11)
+
+        // an edit that was never saved, then quit
+        vm.preferences.localPollIntervalSeconds = 23
+        vm.saveOnTermination()
+        #expect(try readStored(file).localPollIntervalSeconds == 23)
+        // the wait at termination stays bounded
+        #expect(ViewModel.terminationSaveTimeout == 5)
+    }
+
+    @MainActor @Test func terminationBeforeLoadKeepsExistingFile() async throws {
+        let (dir, file) = try preferencesDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (vm, manager) = try viewModelOver(directory: dir, loadDelayNanoseconds: 1_000_000_000)
+        var loaded = Preferences()
+        loaded.localPollIntervalSeconds = 11
+        loaded.legendFontSize = 13
+        loaded.maxDataAgeMinutes = 7
+        try await manager.set(preferences: loaded)
+        try await manager.writePreferences()
+        let before = try Data(contentsOf: file)
+
+        // quitting before the load has finished leaves the file alone
+        vm.saveOnTermination()
+        #expect(try Data(contentsOf: file) == before)
+
+        // an early save writes nothing until the load is done ...
+        vm.preferences.localPollIntervalSeconds = 23
+        vm.savePreferences()
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        #expect(try Data(contentsOf: file) == before)
+        // ... and then writes the stored preferences, not the defaults
+        await vm.preferencesLoaded?.value
+        await vm.flushPreferenceSaves()
+        let written = try readStored(file)
+        #expect(written.localPollIntervalSeconds == 11)
+        #expect(written.legendFontSize == 13)
+        #expect(written.maxDataAgeMinutes == 7)
+    }
+
+    @MainActor @Test func demoWritesNothing() async throws {
+        let (dir, file) = try preferencesDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let manager = try #require(PreferenceManager(directory: dir))
+        let vm = ViewModel(demo: true)
+        vm.preferenceManager = manager
+        vm.persistsToDisk = true
+        vm.savePreferences()
+        await vm.flushPreferenceSaves()
+        vm.saveOnTermination()
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
     @MainActor @Test func localLoopNeverWaitsLessThanOneSecond() {
         let vm = ViewModel()
         vm.preferences.localPollIntervalSeconds = 0

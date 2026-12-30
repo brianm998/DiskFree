@@ -186,6 +186,9 @@ public actor Manager: Sendable {
         self.maxDataAgeMinutes = maxDataAgeMinutes
     }
 
+    /// The retention the poll loops discard data older than (from preferences).
+    var dataAgeMinutes: TimeInterval { maxDataAgeMinutes }
+
     func readNetworkVolumes() async throws -> [NetworkVolume] {
         // statfs gives f_mntfromname like //floof@mammoth/mammoth, f_mntonname
         // like /System/Volumes/Data/mammoth and f_fstypename like smbfs / afpfs
