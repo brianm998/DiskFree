@@ -39,7 +39,7 @@ enum ScreenshotRenderer {
     private static func frame<V: View>(_ content: V, _ vm: ViewModel, title: Bool) -> some View {
         VStack(spacing: 0) {
             if title {
-                Text("The last \(Int(vm.volumeRecordsTimeDurationSeconds / 60)) minutes of free space")
+                Text(vm.preferences.historyRange.toolbarText)
                   .font(.headline)
                   .frame(maxWidth: .infinity, minHeight: 40)
             }

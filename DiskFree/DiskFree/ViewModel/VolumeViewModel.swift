@@ -197,18 +197,25 @@ class VolumeViewModel: Identifiable,
         var gigsUsed: UInt { size.gigsUsed }
     }
 
-    /// how long the data is kept; sets the width of a chart time bucket
-    var retentionSeconds: TimeInterval = 3600 {
-        didSet { if retentionSeconds != oldValue { recomputeCaches() } }
+    /// the width of the chart's time range (preferences.historyRange,
+    /// decision 4528)
+    var rangeSeconds: TimeInterval = 3600 {
+        didSet { if rangeSeconds != oldValue { recomputeCaches() } }
     }
     /// seconds between samples; a gap of more than 3 of these splits the line
     var pollIntervalSeconds: TimeInterval = 4 {
         didSet { if pollIntervalSeconds != oldValue { recomputeCaches() } }
     }
 
-    /// Time-bucketed copy of sizes: the first sample plus the last sample of
-    /// every *completed* bucket.  Samples in the still-open bucket are left
-    /// out, so it only changes when a bucket completes.
+    /// the tiered, bounded history of this volume (decision 4528); the chart
+    /// draws its points from it, `sizes` stays the recent raw tail
+    var history = VolumeHistory() {
+        didSet { recomputeCaches() }
+    }
+
+    /// Time-bucketed copy of the history: the entry with the lowest free
+    /// space of every *completed* display bucket (the still-open bucket is
+    /// left out, task 856), so it only changes when a bucket completes.
     private(set) var chartSizes: [ChartPoint] = []
 
     private(set) var cachedMaxUsed: UInt = 0
@@ -216,43 +223,85 @@ class VolumeViewModel: Identifiable,
     private(set) var cachedMinUsed: UInt = 0
     private(set) var cachedMinFree: UInt = 0
 
-    static func bucketedChartPoints(_ sizes: [SizeInfo], retention: TimeInterval,
-                                    pollInterval: TimeInterval, cap: Int) -> [ChartPoint] {
-        guard let first = sizes.first else { return [] }
-        let width = max(retention / Double(max(cap, 1)), 1)
-        let gap = pollInterval * 3
+    /// What the chart was last computed from: recomputing is skipped while
+    /// none of these changed, so a poll that adds no completed bucket and
+    /// no display bucket boundary does no chart work (task 856).
+    private struct ChartGuard: Equatable {
+        let range: TimeInterval
+        let poll: TimeInterval
+        let completed: Int
+        let gaps: Int
+        let displayBucket: Double
+    }
+    private var chartGuard: ChartGuard?
 
-        var out: [ChartPoint] = [ChartPoint(size: first, segment: 0)]
+    /// Turns the visible entries of a history into plotted points: the entry
+    /// with the lowest free space of every *completed* display bucket, at
+    /// most `cap` points.  The line breaks across a gap: between raw samples
+    /// the rule of decision 4512 (more than three poll intervals and three
+    /// times the previous spacing), between bucket summaries a span wider
+    /// than 1.5 bucket widths (a whole missing bucket: the app was not
+    /// running), and at any entry flagged with a gap.
+    static func chartPoints(_ entries: [HistoryEntry], range: TimeInterval,
+                            pollInterval: TimeInterval, cap: Int) -> [ChartPoint] {
+        guard let first = entries.first else { return [] }
+        let width = max(range / Double(max(cap, 1)), 1)
+
+        var out: [ChartPoint] = [ChartPoint(size: first.size, segment: 0)]
         var segment = 0
-        var prev = first
-        /// spacing of the previous pair of raw samples, so a change of poll
-        /// cadence doesn't read as a gap: history recorded at a longer interval
-        /// stays in one segment when the interval is shortened
+        var pendingMin = entries[0]   // lowest free space seen in pendingBucket
+        var pendingBucket = (first.size.timestamp / width).rounded(.down)
+        var prev = entries[0]
         var prevSpacing: TimeInterval?
-        var pending = out[0]          // last sample seen in pendingBucket
-        var pendingBucket = (first.timestamp / width).rounded(.down)
-        for s in sizes.dropFirst() {
-            let spacing = s.timestamp - prev.timestamp
-            if spacing > gap, spacing > (prevSpacing ?? 0) * 3 { segment += 1 }
-            prevSpacing = spacing
-            prev = s
-            let bucket = (s.timestamp / width).rounded(.down)
-            if bucket != pendingBucket {
-                // pendingBucket completed; its representative is plotted
-                if out.last?.id != pending.id { out.append(pending) }
-                pendingBucket = bucket
+        for e in entries.dropFirst() {
+            let spacing = e.size.timestamp - prev.size.timestamp
+            let rawPair = prev.expectedSpacing <= pollInterval
+                && e.expectedSpacing <= pollInterval
+            let gap: Bool
+            if rawPair {
+                gap = spacing > 3 * pollInterval && spacing > 3 * (prevSpacing ?? 0)
+            } else {
+                gap = spacing > 1.5 * max(prev.expectedSpacing, e.expectedSpacing)
             }
-            pending = ChartPoint(size: s, segment: segment)
+            prevSpacing = spacing
+            prev = e
+            let bucket = (e.size.timestamp / width).rounded(.down)
+            if bucket != pendingBucket {
+                // pendingBucket completed; its lowest-free entry is plotted
+                // with the segment it ended on.  The gap between the two sits
+                // between them: the break applies to e and what follows.
+                if out.last?.id != pendingMin.size.timestamp {
+                    out.append(ChartPoint(size: pendingMin.size, segment: segment))
+                }
+                pendingBucket = bucket
+                pendingMin = e
+                if gap || e.hasGap { segment += 1 }
+            } else {
+                if gap || e.hasGap { segment += 1 }
+                if e.size.importantCapacity < pendingMin.size.importantCapacity {
+                    pendingMin = e
+                }
+            }
         }
-        // `pending` sits in the open bucket (== currentBucket): not plotted
+        // `pendingMin` sits in the open bucket: not plotted
         if out.count > cap { out.removeFirst(out.count - cap) }
         return out
     }
 
     private func recomputeCaches() {
-        let points = Self.bucketedChartPoints(sizes, retention: retentionSeconds,
-                                              pollInterval: pollIntervalSeconds,
-                                              cap: Self.chartPointCap)
+        let width = max(rangeSeconds / Double(max(Self.chartPointCap, 1)), 1)
+        let newest = history.newest ?? 0
+        let guardKey = ChartGuard(range: rangeSeconds, poll: pollIntervalSeconds,
+                                  completed: history.completedBuckets,
+                                  gaps: history.gapCount,
+                                  displayBucket: (newest / width).rounded(.down))
+        guard guardKey != chartGuard else { return }
+        chartGuard = guardKey
+        let entries = history.chartEntries(range: rangeSeconds, now: newest,
+                                           pollInterval: pollIntervalSeconds)
+        let points = Self.chartPoints(entries, range: rangeSeconds,
+                                      pollInterval: pollIntervalSeconds,
+                                      cap: Self.chartPointCap)
         if points != chartSizes { chartSizes = points }
         var maxUsed: UInt = 0, maxFree: UInt = 0
         var minUsed = UInt.max, minFree: UInt = 8000000
@@ -335,7 +384,7 @@ class VolumeViewModel: Identifiable,
         self.init(volume: volume, color: color,
                   lowSpaceWarningThresholdGigs: preferences.lowSpaceWarningThresholdGigs,
                   lowSpaceErrorThresholdGigs: preferences.lowSpaceErrorThresholdGigs)
-        self.retentionSeconds = preferences.maxDataAgeMinutes * 60
+        self.rangeSeconds = preferences.historyRange.seconds
         switch volume {
         case .network:
             self.pollIntervalSeconds = TimeInterval(ViewModel.effectiveNetworkInterval(preferences.networkPollIntervalSeconds))

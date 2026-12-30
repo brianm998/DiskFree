@@ -23,6 +23,7 @@ struct ChartRenderTimingTests {
                          timestamp: now - Double(samples - s) * 4)
             }
             m.sizes = sizes
+            m.history = VolumeHistory.seeded(with: sizes)
             m.lastSize = sizes.last
             return m
         }

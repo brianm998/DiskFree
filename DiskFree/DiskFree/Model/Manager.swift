@@ -50,8 +50,10 @@ public actor Manager: Sendable {
 
     private let inFlightProbes = InFlightProbes() // network mounts with a statfs outstanding
     
-    private var localVolumeSizes: LocalVolumeRecords = [:] // keyed by volume.key
-    private var networkVolumeSizes: NetworkVolumeRecords = [:] // keyed by volume.localMount
+    // tiered, bounded histories (decision 4528): local keyed by volume.key,
+    // network by volume.localMount; one VolumeHistory implementation for both
+    private var localHistories: [String: VolumeHistory] = [:]
+    private var networkHistories: [String: VolumeHistory] = [:]
 
     // every network volume seen this run, keyed by localMount. Automounted
     // shares vanish from `mount` when idle but still work (and remount on access)
@@ -147,59 +149,55 @@ public actor Manager: Sendable {
 
     func loadStoredLocalVolumeRecords(volumes: [LocalVolume]) async {
         do {
-            if let recordKeeper = LocalVolumeRecordKeeper() {
+            if let recordKeeper = HistoryRecordKeeper.local(directory: recordDirectory) {
                 let stored = try await recordKeeper.loadRecords()
-                let initialSizes = Self.migrateNameKeys(stored, volumes: volumes) { a, b in
-                    (a + b).sorted { $0.timestamp < $1.timestamp }
+                let initial = Self.migrateNameKeys(stored, volumes: volumes) { a, b in
+                    VolumeHistory.merged(a, b)
                 }
 
-                localVolumeSizes = initialSizes
-                Log.persistence.info("loaded stored records \(initialSizes.count, privacy: .public)")
-            } 
+                localHistories = initial
+                Log.persistence.info("loaded stored records \(initial.count, privacy: .public)")
+            }
         } catch {
             Log.persistence.error("error loading stored records: \(error, privacy: .public)")
         }
     }
-    
+
     public func loadStoredNetworkVolumeRecords() async -> NetworkVolumeRecords? {
         do {
-            if let recordKeeper = NetworkVolumeRecordKeeper(directory: recordDirectory) {
+            if let knownKeeper = NetworkVolumeRecordKeeper(directory: recordDirectory) {
                 // seed known shares so idle automounted ones are probed (and remounted)
                 do {
-                    for k in try await recordKeeper.loadKnown() {
+                    for k in try await knownKeeper.loadKnown() {
                         knownNetworkVolumes[k.volume.localMount] = k
                     }
                 } catch {
                     Log.persistence.error("error loading known network volumes: \(error, privacy: .public)")
                 }
-                let initialSizes = try await recordKeeper.loadRecords()
+            }
+            if let recordKeeper = HistoryRecordKeeper.network(directory: recordDirectory) {
+                let stored = try await recordKeeper.loadRecords()
 
-                networkVolumeSizes = initialSizes
-                Log.persistence.info("loaded stored records \(initialSizes.count, privacy: .public)")
+                networkHistories = stored
+                Log.persistence.info("loaded stored records \(stored.count, privacy: .public)")
 
-                return initialSizes
-            } 
+                return networkHistories.mapValues { $0.raw }
+            }
         } catch {
             Log.persistence.error("error loading stored records: \(error, privacy: .public)")
         }
         return nil
     }
-    
-    // data older than this is discarded
-    private var maxDataAgeMinutes: TimeInterval = 60
-    
+
+    /// The per-key tiered histories, appended to on every poll.
+    func localVolumeHistories() -> [String: VolumeHistory] { localHistories }
+    func networkVolumeHistories() -> [String: VolumeHistory] { networkHistories }
+
     // keep track of volume sizes
 
     func set(volumes: [LocalVolume]) {
         self.volumes = volumes
     }
-
-    func set(maxDataAgeMinutes: TimeInterval) {
-        self.maxDataAgeMinutes = maxDataAgeMinutes
-    }
-
-    /// The retention the poll loops discard data older than (from preferences).
-    var dataAgeMinutes: TimeInterval { maxDataAgeMinutes }
 
     func readNetworkVolumes() async throws -> [NetworkVolume] {
         // statfs gives f_mntfromname like //floof@mammoth/mammoth, f_mntonname
@@ -361,12 +359,9 @@ public actor Manager: Sendable {
                 knownNetworkVolumes[volume.localMount]?.lastSample = timestamp
                 networkMisses[volume.localMount] = nil
                 Log.network.debug("got size \(String(describing: size), privacy: .public) for \(volume.localMount, privacy: .public)")
-                if var existingList = networkVolumeSizes[volume.localMount] {
-                    existingList.append(size)
-                    networkVolumeSizes[volume.localMount] = existingList
-                } else {
-                    networkVolumeSizes[volume.localMount] = [size]
-                }
+                var history = networkHistories[volume.localMount] ?? VolumeHistory()
+                history.appending(size)
+                networkHistories[volume.localMount] = history
             } else {
                 // no sample this poll: count it, so the share can be shown as
                 // not connected after several in a row
@@ -379,20 +374,9 @@ public actor Manager: Sendable {
             catch { Log.persistence.error("error saving known network volumes: \(error, privacy: .public)") }
         }
 
-        // only keep newer entries 
-        let maxOldAge = Date().timeIntervalSince1970 - maxDataAgeMinutes*60 - 60
-        
-        for (volume, sizes) in networkVolumeSizes {
-            var newEnough: [SizeInfo] = []
-            for info in sizes {
-                if info.timestamp > maxOldAge {
-                    newEnough.append(info)
-                }
-            }
-            networkVolumeSizes[volume] = newEnough
-        }
-        
-        return (networkVolumes, networkVolumeSizes)
+        // the stores are bounded (decision 4528); the view models get the
+        // recent full-resolution tail, the chart reads the tiers
+        return (networkVolumes, networkHistories.mapValues { $0.raw })
     }
     
     func recordLocalVolumeSizes() async throws -> LocalVolumeRecords {
@@ -419,23 +403,16 @@ public actor Manager: Sendable {
             return out
         }
         for (volume, size) in results {
-            if let size { localVolumeSizes[volume.key, default: []].append(size) }
+            if let size {
+                var history = localHistories[volume.key] ?? VolumeHistory()
+                history.appending(size)
+                localHistories[volume.key] = history
+            }
         }
 
-        // only keep newer entries 
-        let maxOldAge = Date().timeIntervalSince1970 - maxDataAgeMinutes*60 - 60
-        
-        for (volume, sizes) in localVolumeSizes {
-            var newEnough: [SizeInfo] = []
-            for info in sizes {
-                if info.timestamp > maxOldAge {
-                    newEnough.append(info)
-                }
-            }
-            localVolumeSizes[volume] = newEnough
-        }
-        
-        return localVolumeSizes
+        // the stores are bounded (decision 4528); the view models get the
+        // recent full-resolution tail, the chart reads the tiers
+        return localHistories.mapValues { $0.raw }
     }
 
 

@@ -28,7 +28,12 @@ public struct Preferences: Codable, Sendable {
     var legendFontSize: CGFloat
     var lowSpaceWarningThresholdGigs: UInt
     var lowSpaceErrorThresholdGigs: UInt // not used
+    /// Written by versions before the tiered history (decision 4528): still
+    /// decoded so current preference files load, but ignored — retention is
+    /// fixed by the history tiers and the range picker.
     var maxDataAgeMinutes: TimeInterval
+    /// the chart's time range, chosen by the range picker (decision 4528)
+    var historyRange: HistoryRange
 
     init() {
         // defaults are set here
@@ -49,20 +54,18 @@ public struct Preferences: Codable, Sendable {
         legendFontSize = 24
         lowSpaceWarningThresholdGigs = 100
         lowSpaceErrorThresholdGigs = 20
-        maxDataAgeMinutes = 60 // one hour
+        maxDataAgeMinutes = 60 // one hour; ignored since decision 4528
+        historyRange = .hour1
     }
 
     static let localPollIntervalRange = 1...3600
     static let networkPollIntervalRange = 5...3600
-    static let maxDataAgeMinutesRange: ClosedRange<TimeInterval> = 1...1440
 
     /// A copy with the settings that could spin the poll loops clamped into range.
     func sanitized() -> Preferences {
         var p = self
         p.localPollIntervalSeconds = min(max(p.localPollIntervalSeconds, Self.localPollIntervalRange.lowerBound), Self.localPollIntervalRange.upperBound)
         p.networkPollIntervalSeconds = min(max(p.networkPollIntervalSeconds, Self.networkPollIntervalRange.lowerBound), Self.networkPollIntervalRange.upperBound)
-        let age = p.maxDataAgeMinutes.isFinite ? p.maxDataAgeMinutes : Preferences().maxDataAgeMinutes
-        p.maxDataAgeMinutes = min(max(age, Self.maxDataAgeMinutesRange.lowerBound), Self.maxDataAgeMinutesRange.upperBound)
         return p
     }
 
@@ -72,7 +75,7 @@ public struct Preferences: Codable, Sendable {
              networkPollIntervalSeconds, showSettingsView, chartType, showFreeSpace,
              showUsedSpace, soundVoiceOnWarnings, soundVoiceOnErrors, warningVoice,
              errorVoice, legendFontSize, lowSpaceWarningThresholdGigs,
-             lowSpaceErrorThresholdGigs, maxDataAgeMinutes
+             lowSpaceErrorThresholdGigs, maxDataAgeMinutes, historyRange
     }
 
     /// Tolerant decoding: any missing key takes its default from init(), and so
@@ -122,6 +125,8 @@ public struct Preferences: Codable, Sendable {
         lowSpaceWarningThresholdGigs = tolerant(UInt.self, .lowSpaceWarningThresholdGigs, lowSpaceWarningThresholdGigs)
         lowSpaceErrorThresholdGigs = tolerant(UInt.self, .lowSpaceErrorThresholdGigs, lowSpaceErrorThresholdGigs)
         maxDataAgeMinutes = tolerant(TimeInterval.self, .maxDataAgeMinutes, maxDataAgeMinutes)
+        // a range written by another version takes the default, like chartType
+        historyRange = tolerant(HistoryRange.self, .historyRange, historyRange)
         self = sanitized()
     }
 }
