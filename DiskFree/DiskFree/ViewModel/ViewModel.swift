@@ -308,44 +308,34 @@ public final class ViewModel {
         }
     }
 
+    /// Consecutive polls without a sample after which a network share is
+    /// shown as not connected.  The network poll runs every
+    /// `preferences.networkPollIntervalSeconds` (30 s by default, 5 s at the
+    /// shortest), so three misses are about 90 s of silence at the default
+    /// interval: one would dim the legend for a single slow probe, which is
+    /// already bounded by `Manager.dfTimeoutSeconds` (10 s), and three keeps
+    /// a share that comes back from reading as broken for minutes.
+    nonisolated static let networkShareMissLimit = 3
+
     /// One network poll.  Returns the poll interval, or nil if cancelled.
-    private func networkPollOnce() async -> Int? {
+    func networkPollOnce() async -> Int? {
         await preferencesLoaded?.value
         do {
             let (newNetworkVolumes, sizeRecords) =
               try await manager.recordNetworkVolumeSizes()
 
+            // Reconcile before the view update: the not-connected state comes
+            // from probe evidence only, and checkSpaceAlerts (called from
+            // networkRecordViewUpdate) then stays quiet about a share that
+            // just went stale, and says nothing again merely because it
+            // reconnected.
+            let missedPolls = await manager.networkShareMisses()
+            reconcileNetworkShares(newNetworkVolumes,
+                                   missedPolls: missedPolls,
+                                   records: sizeRecords)
+
             await networkRecordViewUpdate(volumes: newNetworkVolumes,
                                           records: sizeRecords)
-
-            /*
-             reconcile the existing network volumes with new ones
-             create view models for new network volumes
-             */
-            for newVolume in newNetworkVolumes {
-                var isNew = true
-                for volumeView in networkVolumes {
-                    if volumeView.volume == newVolume {
-                        // set sizes here
-                        if let sizes = sizeRecords[volumeView.volume.key] {
-                            volumeView.sizes = sizes
-                        }
-                        isNew = false
-                        break
-                    }
-                }
-
-                if isNew {
-                    let viewModel = VolumeViewModel(volume: newVolume,
-                                                    color: .purple,
-                                                    preferences: preferences)
-                    viewModel.isSelected = !preferences.networkVolumesHidden.contains(newVolume.localMount)
-                    if let sizes = sizeRecords[newVolume.localMount] {
-                        viewModel.sizes = sizes
-                    }
-                    networkVolumes.append(viewModel)
-                }
-            }
         } catch is CancellationError {
             return nil
         } catch {
@@ -822,6 +812,54 @@ public final class ViewModel {
                 localVolumes.append(vm)
             }
         }
+    }
+
+    /// Merge the manager's known shares into networkVolumes, by mount.  Like
+    /// `reconcileLocalVolumes`, existing view models are kept with their
+    /// history and selection; new ones are appended selected from the hidden
+    /// set.  `missedPolls` (from `Manager.networkShareMisses()`) counts each
+    /// mount's consecutive polls without a sample: at
+    /// `networkShareMissLimit` or more the share is marked not connected, and
+    /// the first good sample puts it straight back.  A share the manager has
+    /// forgotten leaves the list; one that returns later gets a fresh view
+    /// model following the stored hidden/shown choice.  Returns whether
+    /// anything changed.
+    @discardableResult
+    func reconcileNetworkShares(_ shares: [NetworkVolume],
+                                missedPolls: [String: Int] = [:],
+                                records: NetworkVolumeRecords = [:]) -> Bool
+    {
+        let known = Set(shares.map(\.localMount))
+        var changed = false
+        // a share the manager has forgotten (knownShareExpiry) leaves the list
+        if networkVolumes.contains(where: { !known.contains($0.volume.key) }) {
+            networkVolumes.removeAll { !known.contains($0.volume.key) }
+            changed = true
+        }
+        for share in shares {
+            let mounted = (missedPolls[share.localMount] ?? 0) < Self.networkShareMissLimit
+            if let existing = networkVolumes.first(where: { $0.volume.key == share.localMount }) {
+                if existing.isMounted != mounted {
+                    existing.isMounted = mounted
+                    changed = true
+                }
+                if let sizes = records[share.localMount], sizes != existing.sizes {
+                    existing.sizes = sizes
+                    changed = true
+                }
+            } else {
+                let vm = VolumeViewModel(volume: share,
+                                          color: .purple,
+                                          preferences: preferences)
+                vm.isSelected = !preferences.networkVolumesHidden.contains(share.localMount)
+                if let sizes = records[share.localMount] {
+                    vm.sizes = sizes
+                }
+                networkVolumes.append(vm)
+                changed = true
+            }
+        }
+        return changed
     }
 
     func updateManager() {
