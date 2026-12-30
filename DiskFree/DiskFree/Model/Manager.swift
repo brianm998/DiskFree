@@ -58,6 +58,13 @@ public actor Manager: Sendable {
     // (persisted, and forgotten after `knownShareExpiry` without a sample)
     private var knownNetworkVolumes: [String: KnownNetworkVolume] = [:]
 
+    // per mount, consecutive polls that produced no sample (statfs answered
+    // nothing, the mount did not match, the probe timed out, or a probe for
+    // the mount is still in flight).  Not persisted: a relaunch starts at
+    // zero, so a share never looks disconnected just because the app started.
+    // Dropped when the share is forgotten at `knownShareExpiry`.
+    private var networkMisses: [String: Int] = [:]
+
     static let knownShareExpiry: TimeInterval = 24 * 3600
 
     // test seams: the clock, and where network records are kept
@@ -68,6 +75,11 @@ public actor Manager: Sendable {
     func setRecordDirectory(_ url: URL?) { recordDirectory = url }
 
     var knownShareMounts: [String] { knownNetworkVolumes.keys.sorted() }
+
+    /// Per mount, the consecutive polls since its last sample (see
+    /// `networkMisses`).  The view model reads this after each poll to decide
+    /// when a share stops answering and should be shown as not connected.
+    func networkShareMisses() -> [String: Int] { networkMisses }
 
     var dfTimeoutSeconds: TimeInterval = 10
     var localTimeoutSeconds: TimeInterval = 5
@@ -315,6 +327,9 @@ public actor Manager: Sendable {
         knownNetworkVolumes = knownNetworkVolumes.filter {
             nowDate.timeIntervalSince1970 - $0.value.lastSample <= Self.knownShareExpiry
         }
+        // a forgotten share takes its miss count with it
+        let remembered = Set(knownNetworkVolumes.keys)
+        networkMisses = networkMisses.filter { remembered.contains($0.key) }
         for v in mounted {
             let last = knownNetworkVolumes[v.localMount]?.lastSample ?? nowDate.timeIntervalSince1970
             knownNetworkVolumes[v.localMount] = KnownNetworkVolume(volume: v, lastSample: last)
@@ -322,33 +337,40 @@ public actor Manager: Sendable {
         let networkVolumes = knownNetworkVolumes.values.map(\.volume).sorted()
         let timestamp = nowDate.timeIntervalSince1970
 
-        await withTaskGroup(of: (NetworkVolume, SizeInfo?)?.self) { group in
+        // one probe per mount: a hung mount keeps its thread blocked in the
+        // kernel (sizeOf refuses a second probe while one is outstanding),
+        // and that refusal arrives here as another poll without a sample
+        let results: [(NetworkVolume, SizeInfo?)] = await withTaskGroup(of: (NetworkVolume, SizeInfo?).self) { group in
             for volume in networkVolumes {
                 group.addTask {
                     do {
-                        if let size = try await self.sizeOf(volume: volume, at: timestamp) {
-                            return (volume, size)
-                        }
+                        return (volume, try await self.sizeOf(volume: volume, at: timestamp))
                     } catch {
                         Log.network.error("error querying \(volume.localMount, privacy: .public): \(error, privacy: .public)")
+                        return (volume, nil)
                     }
-                    return nil
                 }
             }
+            var out: [(NetworkVolume, SizeInfo?)] = []
+            for await r in group { out.append(r) }
+            return out
+        }
 
-            for await result in group {
-                if let (volume, size) = result {
-                    if let size {
-                        knownNetworkVolumes[volume.localMount]?.lastSample = timestamp
-                        Log.network.debug("got size \(String(describing: size), privacy: .public) for \(volume.localMount, privacy: .public)")
-                        if var existingList = networkVolumeSizes[volume.localMount] {
-                            existingList.append(size)
-                            networkVolumeSizes[volume.localMount] = existingList
-                        } else {
-                            networkVolumeSizes[volume.localMount] = [size]
-                        }
-                    }
+        for (volume, size) in results {
+            if let size {
+                knownNetworkVolumes[volume.localMount]?.lastSample = timestamp
+                networkMisses[volume.localMount] = nil
+                Log.network.debug("got size \(String(describing: size), privacy: .public) for \(volume.localMount, privacy: .public)")
+                if var existingList = networkVolumeSizes[volume.localMount] {
+                    existingList.append(size)
+                    networkVolumeSizes[volume.localMount] = existingList
+                } else {
+                    networkVolumeSizes[volume.localMount] = [size]
                 }
+            } else {
+                // no sample this poll: count it, so the share can be shown as
+                // not connected after several in a row
+                networkMisses[volume.localMount, default: 0] += 1
             }
         }
 
