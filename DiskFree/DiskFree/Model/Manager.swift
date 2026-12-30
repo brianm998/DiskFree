@@ -608,9 +608,22 @@ final class CapacityCache: @unchecked Sendable {
         var e = entry
         if entry == nil || now - entry!.at >= Self.refreshInterval || now < entry!.at {
             if let c = lookup() {
-                e = Entry(at: now,
-                          importantOffset: c.important - base.importantCapacity,
-                          opportunisticExtra: c.opportunistic - c.important)
+                if c.important <= 0 && base.importantCapacity > 0 {
+                    // macOS answered 0 for a volume statfs says has free space:
+                    // no usable answer, keep the statfs figures (the entry is
+                    // still stored, so the lookup runs at most once per interval)
+                    e = Entry(at: now, importantOffset: 0, opportunisticExtra: 0)
+                } else if c.opportunistic <= 0 {
+                    // keep the important offset, but do not read "used" as the
+                    // whole disk: no extra purgeable allowance this refresh
+                    e = Entry(at: now,
+                              importantOffset: c.important - base.importantCapacity,
+                              opportunisticExtra: 0)
+                } else {
+                    e = Entry(at: now,
+                              importantOffset: c.important - base.importantCapacity,
+                              opportunisticExtra: c.opportunistic - c.important)
+                }
                 lock.lock(); entries[key] = e; lock.unlock()
             }
         }
