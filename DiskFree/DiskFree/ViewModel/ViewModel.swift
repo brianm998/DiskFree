@@ -324,18 +324,22 @@ public final class ViewModel {
             let (newNetworkVolumes, sizeRecords) =
               try await manager.recordNetworkVolumeSizes()
 
-            // Reconcile before the view update: the not-connected state comes
-            // from probe evidence only, and checkSpaceAlerts (called from
-            // networkRecordViewUpdate) then stays quiet about a share that
-            // just went stale, and says nothing again merely because it
-            // reconnected.
+            // The not-connected state comes from probe evidence only: flip it
+            // (and drop the shares the manager has forgotten) before the view
+            // update, so checkSpaceAlerts — called from there — stays quiet
+            // about a share that just went stale, and says nothing again
+            // merely because it reconnected.
             let missedPolls = await manager.networkShareMisses()
-            reconcileNetworkShares(newNetworkVolumes,
-                                   missedPolls: missedPolls,
-                                   records: sizeRecords)
+            reconcileNetworkShares(newNetworkVolumes, missedPolls: missedPolls)
 
             await networkRecordViewUpdate(volumes: newNetworkVolumes,
                                           records: sizeRecords)
+
+            /*
+             reconcile the existing network volumes with new ones
+             create view models for new network volumes
+             */
+            reconcileNetworkVolumes(with: newNetworkVolumes, records: sizeRecords)
         } catch is CancellationError {
             return nil
         } catch {
@@ -814,25 +818,17 @@ public final class ViewModel {
         }
     }
 
-    /// Merge the manager's known shares into networkVolumes, by mount.  Like
-    /// `reconcileLocalVolumes`, existing view models are kept with their
-    /// history and selection; a share remounted with another user, host or
-    /// protocol keeps its view model — so its id, selection, history and alert
-    /// state survive — and takes the new volume only when it really changed
-    /// (decision 4518), so an ordinary poll invalidates no views.  New shares
-    /// are appended selected from the hidden set.  This mirrors
-    /// `reconcileNetworkVolumes`, plus the not-connected state; the poll calls
-    /// this one.  `missedPolls` (from
-    /// `Manager.networkShareMisses()`) counts each mount's consecutive polls
-    /// without a sample: at `networkShareMissLimit` or more the share is
-    /// marked not connected, and the first good sample puts it straight back.
-    /// A share the manager has forgotten leaves the list; one that returns
-    /// later gets a fresh view model following the stored hidden/shown choice.
-    /// Returns whether anything changed.
+    /// Mark the network shares whose probes have produced no sample for
+    /// `networkShareMissLimit` consecutive polls (`missedPolls`, from
+    /// `Manager.networkShareMisses()`) as not connected, and drop the shares
+    /// the manager has forgotten (`knownShareExpiry`): they leave
+    /// networkVolumes, and one that returns later is appended by
+    /// `reconcileNetworkVolumes` following the stored hidden/shown choice.
+    /// The first good sample puts a share straight back, with its history and
+    /// its selection.  Returns whether anything changed.
     @discardableResult
     func reconcileNetworkShares(_ shares: [NetworkVolume],
-                                missedPolls: [String: Int] = [:],
-                                records: NetworkVolumeRecords = [:]) -> Bool
+                                missedPolls: [String: Int] = [:]) -> Bool
     {
         let known = Set(shares.map(\.localMount))
         var changed = false
@@ -842,29 +838,11 @@ public final class ViewModel {
             changed = true
         }
         for share in shares {
+            guard let existing = networkVolumes.first(where: { $0.volume.key == share.localMount })
+            else { continue } // new: reconcileNetworkVolumes appends it, connected
             let mounted = (missedPolls[share.localMount] ?? 0) < Self.networkShareMissLimit
-            if let existing = networkVolumes.first(where: { $0.volume.key == share.localMount }) {
-                if existing.volume != .network(share) {
-                    existing.volume = .network(share)
-                    changed = true
-                }
-                if existing.isMounted != mounted {
-                    existing.isMounted = mounted
-                    changed = true
-                }
-                if let sizes = records[share.localMount], sizes != existing.sizes {
-                    existing.sizes = sizes
-                    changed = true
-                }
-            } else {
-                let vm = VolumeViewModel(volume: share,
-                                          color: .purple,
-                                          preferences: preferences)
-                vm.isSelected = !preferences.networkVolumesHidden.contains(share.localMount)
-                if let sizes = records[share.localMount] {
-                    vm.sizes = sizes
-                }
-                networkVolumes.append(vm)
+            if existing.isMounted != mounted {
+                existing.isMounted = mounted
                 changed = true
             }
         }

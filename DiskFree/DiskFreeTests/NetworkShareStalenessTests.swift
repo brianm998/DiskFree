@@ -82,7 +82,7 @@ struct NetworkShareStalenessTests {
     @Test func singleMissStaysConnectedAndLimitMissesDisconnect() {
         let vm = makeModel()
         let share = Self.nv()
-        vm.reconcileNetworkShares([share])
+        vm.reconcileNetworkVolumes(with: [share], records: [:])
         let v = vm.networkVolumes[0]
         #expect(v.isMounted)
         vm.reconcileNetworkShares([share],
@@ -99,17 +99,21 @@ struct NetworkShareStalenessTests {
     @Test func reconnectKeepsHistoryAndSelection() {
         let vm = makeModel()
         let share = Self.nv()
-        vm.reconcileNetworkShares([share],
-                                  records: [share.localMount: [Self.size(1), Self.size(2)]])
+        vm.reconcileNetworkVolumes(with: [share],
+                                   records: [share.localMount: [Self.size(1), Self.size(2)]])
         let v = vm.networkVolumes[0]
         v.isSelected = false
         vm.reconcileNetworkShares([share],
                                   missedPolls: [share.localMount: ViewModel.networkShareMissLimit])
         #expect(!v.isMounted)
         #expect(v.sizes.count == 2) // no sample: the history is kept
-        vm.reconcileNetworkShares([share],
-                                  records: [share.localMount: [Self.size(1), Self.size(2), Self.size(3)]])
+        // the first poll with a sample: same view model, history plus the new
+        // sample, selection untouched
+        vm.reconcileNetworkShares([share])
+        vm.reconcileNetworkVolumes(with: [share],
+                                   records: [share.localMount: [Self.size(1), Self.size(2), Self.size(3)]])
         #expect(v.isMounted)
+        #expect(vm.networkVolumes[0] === v)
         #expect(v.sizes.count == 3)
         #expect(v.isSelected == false)
     }
@@ -169,11 +173,10 @@ struct NetworkShareStalenessTests {
     @Test func staleShareIsLeftOutOfTheChart() {
         let vm = makeModel()
         let share = Self.nv()
+        vm.reconcileNetworkVolumes(with: [share],
+                                   records: [share.localMount: [Self.size(1)]])
         vm.reconcileNetworkShares([share],
-                                  records: [share.localMount: [Self.size(1)]])
-        vm.reconcileNetworkShares([share],
-                                  missedPolls: [share.localMount: ViewModel.networkShareMissLimit],
-                                  records: [share.localMount: [Self.size(1)]])
+                                  missedPolls: [share.localMount: ViewModel.networkShareMissLimit])
         #expect(!vm.networkVolumes[0].isMounted)
         #expect(vm.chartRange(showFree: true, showUsed: true) == ViewModel.emptyChartRange)
     }

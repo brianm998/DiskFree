@@ -84,8 +84,7 @@ struct LowSpaceAlertTests {
                                          records: ["/mnt/x": [size(gigs: 100), size(gigs: 19)]])
         #expect(said().count == 1) // nothing for a disconnected share
         // it reconnects with a still-low sample: no repeated announcement
-        vm.reconcileNetworkShares([share],
-                                  records: ["/mnt/x": [size(gigs: 100), size(gigs: 19), size(gigs: 18)]])
+        vm.reconcileNetworkShares([share])
         #expect(v.isMounted)
         await vm.networkRecordViewUpdate(volumes: [share],
                                          records: ["/mnt/x": [size(gigs: 100), size(gigs: 19), size(gigs: 18)]])
