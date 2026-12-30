@@ -65,20 +65,136 @@ struct VolumeViewModelTests {
         #expect(r?.map(\.id) == [big.id, small.id])
     }
 
-    @Test func changeAmountKBPerSecond() {
-        let m = model()
-        let old = SizeInfo(importantCapacity: 1000 * 1024, opportunisticCapacity: 0, totalCapacity: 0, timestamp: 10)
-        let new = SizeInfo(importantCapacity: 3000 * 1024, opportunisticCapacity: 0, totalCapacity: 0, timestamp: 14)
-        #expect(m.changeAmount(for: old, and: new) == 500)
-        // symmetric: absolute difference over absolute time
-        #expect(m.changeAmount(for: new, and: old) == 500)
+    // MARK: change rate
+
+    /// free space in bytes at a time; only the rate looks at it
+    func bytes(free: Int, t: TimeInterval) -> SizeInfo {
+        SizeInfo(importantCapacity: free, opportunisticCapacity: free,
+                 totalCapacity: 1000 * Self.g, timestamp: t)
     }
 
-    @Test func changeAmountNoChange() {
-        let m = model()
-        let s = sample(free: 10, used: 10, t: 1)
-        let later = sample(free: 10, used: 10, t: 5)
-        #expect(m.changeAmount(for: s, and: later) == 0)
+    /// the default poll interval of a local volume
+    static let poll: TimeInterval = 4
+
+    @Test func risingRateIsUp() {
+        // 8 MB more free over 4 s: 2 MB/s up
+        let r = VolumeViewModel.currentChangeRate([bytes(free: 1_000_000_000, t: 0),
+                                                   bytes(free: 1_008_000_000, t: 4)],
+                                                  pollInterval: Self.poll)
+        #expect(r?.direction == .up)
+        #expect(r?.bytesPerSecond == 2_000_000)
+        #expect(r?.numberAndUnit.number == "2")
+        #expect(r?.numberAndUnit.unit == "MB/s")
+    }
+
+    @Test func fallingRateHasSameMagnitudeIsDown() {
+        // the mirror of risingRateIsUp: same magnitude, down
+        let r = VolumeViewModel.currentChangeRate([bytes(free: 1_008_000_000, t: 0),
+                                                   bytes(free: 1_000_000_000, t: 4)],
+                                                  pollInterval: Self.poll)
+        #expect(r?.direction == .down)
+        #expect(r?.bytesPerSecond == 2_000_000)
+    }
+
+    @Test func steadySamplesGiveNoRate() {
+        let samples = (0..<5).map { bytes(free: 1_000_000_000, t: TimeInterval($0 * 4)) }
+        #expect(VolumeViewModel.currentChangeRate(samples, pollInterval: Self.poll) == nil)
+    }
+
+    @Test func twoBackSmoothingWhenContiguous() {
+        // +4 MB then +12 MB in 4 s steps.  The newest pair alone would read
+        // 3 MB/s; the two-samples-back window reads 16 MB over 8 s: 2 MB/s.
+        let r = VolumeViewModel.currentChangeRate([bytes(free: 1_000_000_000, t: 0),
+                                                   bytes(free: 1_004_000_000, t: 4),
+                                                   bytes(free: 1_016_000_000, t: 8)],
+                                                  pollInterval: Self.poll)
+        #expect(r?.bytesPerSecond == 2_000_000)
+        #expect(r?.direction == .up)
+    }
+
+    @Test func samplesAWayApartGiveNoRate() {
+        // the ticket's repro: 500 GB then 400 GB free, a day apart.  The old
+        // code ignored the time between them and showed "1 mb/s".
+        let day: TimeInterval = 86400
+        #expect(VolumeViewModel.currentChangeRate([bytes(free: 500 * 1_000_000_000, t: 0),
+                                                   bytes(free: 400 * 1_000_000_000, t: day)],
+                                                  pollInterval: Self.poll) == nil)
+    }
+
+    @Test func rateStopsAcrossRestartGap() {
+        // history from before the app was closed, then the first samples of a
+        // new run: no rate until the new samples are contiguous with each other
+        let day: TimeInterval = 86400
+        let restart = [bytes(free: 500_000_000_000, t: 0),
+                       bytes(free: 500_000_000_000, t: 4),
+                       bytes(free: 400_000_000_000, t: day + 4)]
+        #expect(VolumeViewModel.currentChangeRate(restart, pollInterval: Self.poll) == nil)
+        // one contiguous sample after the gap: a rate again
+        let r = VolumeViewModel.currentChangeRate(restart + [bytes(free: 401_000_000_000,
+                                                                   t: day + 8)],
+                                                  pollInterval: Self.poll)
+        #expect(r?.direction == .up)
+        #expect(r?.bytesPerSecond == 250_000_000)
+    }
+
+    @Test func equalTimestampsGiveNoRate() {
+        // no division by zero
+        #expect(VolumeViewModel.currentChangeRate([bytes(free: 1_000_000_000, t: 5),
+                                                   bytes(free: 1_100_000_000, t: 5)],
+                                                  pollInterval: Self.poll) == nil)
+    }
+
+    @Test func fewerThanTwoSamplesGiveNoRate() {
+        #expect(VolumeViewModel.currentChangeRate([], pollInterval: Self.poll) == nil)
+        #expect(VolumeViewModel.currentChangeRate([bytes(free: 1_000_000_000, t: 0)],
+                                                  pollInterval: Self.poll) == nil)
+    }
+
+    @Test func thresholdHidesSlowRates() {
+        // about 1 MB/s, strict: just below and exactly at it are hidden
+        let base: TimeInterval = 0
+        for extra in [999_999, 1_000_000] {
+            #expect(VolumeViewModel.currentChangeRate([bytes(free: 1_000_000_000, t: base),
+                                                       bytes(free: 1_000_000_000 + extra,
+                                                              t: base + 1)],
+                                                      pollInterval: Self.poll) == nil)
+        }
+        let r = VolumeViewModel.currentChangeRate([bytes(free: 1_000_000_000, t: base),
+                                                   bytes(free: 1_001_000_001, t: base + 1)],
+                                                  pollInterval: Self.poll)
+        #expect(r != nil)
+    }
+
+    @Test func rateSwitchesToGBAtThousandMBPerSecond() {
+        let mega = VolumeViewModel.currentChangeRate([bytes(free: 0, t: 0),
+                                                      bytes(free: 999_000_000, t: 1)],
+                                                     pollInterval: Self.poll)
+        let giga = VolumeViewModel.currentChangeRate([bytes(free: 0, t: 0),
+                                                      bytes(free: 1_000_000_000, t: 1)],
+                                                     pollInterval: Self.poll)
+        #expect(mega?.numberAndUnit.number == "999")
+        #expect(mega?.numberAndUnit.unit == "MB/s")
+        #expect(giga?.numberAndUnit.number == "1.0")
+        #expect(giga?.numberAndUnit.unit == "GB/s")
+    }
+
+    @Test func slowerPollCadenceStillGivesARate() {
+        // history recorded every 30 s while the interval says 4 s: the spacing
+        // is within 3 times the previous one, so it is not a gap
+        let samples = (0..<10).map { bytes(free: 1_000_000_000 + $0 * 60_000_000,
+                                           t: TimeInterval($0 * 30)) }
+        let r = VolumeViewModel.currentChangeRate(samples, pollInterval: Self.poll)
+        // two samples back: 120 MB over 60 s
+        #expect(r?.bytesPerSecond == 2_000_000)
+    }
+
+    @Test @MainActor func changeRateOnTheModel() {
+        let m = model([bytes(free: 1_000_000_000, t: 0),
+                       bytes(free: 1_008_000_000, t: 4)])
+        #expect(m.changeRate?.direction == .up)
+        #expect(m.changeRate?.numberAndUnit.unit == "MB/s")
+        // nothing recent: no rate, and the legend shows nothing
+        #expect(model().changeRate == nil)
     }
 
     @Test func isBelowWithoutSizeIsFalse() {
