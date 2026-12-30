@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import SwiftUI
 @testable import DiskFree
 
 final class ProbeCounter: @unchecked Sendable {
@@ -74,5 +75,89 @@ struct ViewModelPollingTests {
         await vm.stopPollingAndWait()
         #expect(counter.count >= 5)
         #expect(maxActive.count == 1)
+    }
+}
+
+/// The chart's Y axis when there is nothing to plot, and when there is.
+@MainActor
+struct ChartRangeTests {
+    func vol(_ name: String) -> LocalVolume {
+        LocalVolume(name: name, mountPoint: "/Volumes/\(name)", userVisibleMountPoint: "/Volumes/\(name)",
+                    isInternal: false, isEjectable: true, uuid: "UUID-\(name)")
+    }
+
+    func size(freeGB: Int, totalGB: Int, at seconds: TimeInterval) -> SizeInfo {
+        let gb = 1_000_000_000
+        return SizeInfo(importantCapacity: freeGB*gb, opportunisticCapacity: freeGB*gb,
+                        totalCapacity: totalGB*gb, timestamp: seconds)
+    }
+
+    /// A fresh model with no polling of any kind, so nothing discovers volumes.
+    func makeModel() -> ViewModel {
+        let vm = ViewModel()
+        vm.persistsToDisk = false
+        return vm
+    }
+
+    /// A selected, mounted volume with `count` samples 60 s apart, all with the
+    /// same free space (so any plotted subset gives the same min and max).
+    func volume(_ name: String, freeGB: Int, totalGB: Int, count: Int = 3) -> VolumeViewModel {
+        let vm = VolumeViewModel(volume: .local(vol(name)), color: .purple, preferences: Preferences())
+        vm.sizes = (0..<count).map { size(freeGB: freeGB, totalGB: totalGB, at: 1_000 + Double($0)*60) }
+        vm.lastSize = vm.sizes.last
+        return vm
+    }
+
+    @Test func noVolumesGivesEmptyChartRange() {
+        let vm = makeModel()
+        #expect(vm.localVolumes.isEmpty)
+        #expect(vm.chartRange(showFree: true, showUsed: true) == ViewModel.emptyChartRange)
+        #expect(vm.chartRange(showFree: true, showUsed: true) == 0...100)
+    }
+
+    @Test func unselectedVolumeGivesEmptyChartRange() {
+        let vm = makeModel()
+        let v = volume("A", freeGB: 500, totalGB: 1000)
+        v.isSelected = false
+        vm.localVolumes = [v]
+        #expect(vm.chartRange(showFree: true, showUsed: false) == 0...100)
+        v.isSelected = true
+        vm.localVolumes = [v]
+        // A: min 480, max 500.  Buffer: (500-480)/8 = 2
+        #expect(vm.chartRange(showFree: true, showUsed: false) == 478...502)
+    }
+
+    @Test func bothFlagsOffGivesEmptyChartRange() {
+        let vm = makeModel()
+        vm.localVolumes = [volume("A", freeGB: 500, totalGB: 1000)]
+        #expect(vm.chartRange(showFree: false, showUsed: false) == 0...100)
+    }
+
+    @Test func selectedVolumeWithoutSamplesDoesNotAffectTheRange() {
+        let vm = makeModel()
+        let withSamples = volume("A", freeGB: 500, totalGB: 1000)
+        let empty = volume("B", freeGB: 10, totalGB: 100, count: 0)
+        #expect(empty.chartSizes.isEmpty)
+        vm.localVolumes = [withSamples, empty]
+        // same as A alone: the volume with no samples is not plotted
+        #expect(vm.chartRange(showFree: true, showUsed: false) == 478...502)
+    }
+
+    @Test func zeroFreeSpaceStillGivesARangeWithHeight() {
+        let vm = makeModel()
+        vm.localVolumes = [volume("A", freeGB: 0, totalGB: 100)]
+        let range = vm.chartRange(showFree: true, showUsed: false)
+        #expect(range.lowerBound < range.upperBound)
+        #expect(range == 0...1)
+    }
+
+    /// Pins the axis for two ordinary volumes: what the chart showed before the
+    /// empty-range handling was added, so normal charts are unaffected.
+    @Test func twoOrdinaryVolumesKeepTheirRange() {
+        let vm = makeModel()
+        vm.localVolumes = [volume("A", freeGB: 500, totalGB: 1000),
+                           volume("B", freeGB: 600, totalGB: 1000)]
+        // A: min 480, max 500.  B: min 580, max 600.  Buffer: (600-480)/8 = 15
+        #expect(vm.chartRange(showFree: true, showUsed: false) == 465...615)
     }
 }
