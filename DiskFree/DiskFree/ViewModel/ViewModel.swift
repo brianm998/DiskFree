@@ -539,8 +539,9 @@ public final class ViewModel {
         }
     }
 
-    /// Where spoken alerts go; tests replace it.
-    @ObservationIgnored nonisolated(unsafe) var speak: (String, VoiceActor.Voice) -> Void = { message, voice in
+    /// Where spoken alerts go; tests replace it. `voice` is an installed voice id or
+    /// "" for the system default.
+    @ObservationIgnored nonisolated(unsafe) var speak: (String, String) -> Void = { message, voice in
         say(message, as: voice)
     }
 
@@ -579,7 +580,7 @@ public final class ViewModel {
                                     badText: String,
                                     goodText: String,
                                     lowVolumes: ReferenceWritableKeyPath<ViewModel, Set<String>>,
-                                    with voice: VoiceActor.Voice)
+                                    with voice: String)
     {
         let key = volume.volume.key
         let fill = { (text: String) in

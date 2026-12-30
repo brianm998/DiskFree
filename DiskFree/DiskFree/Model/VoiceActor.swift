@@ -5,8 +5,10 @@ import AppKit
 // talk to this global actor directly if you want to know when the speaking ends
 public let voiceActor = VoiceActor()
 
-// use this method to speak and not wait for it to finish
-public func say(_ message: String, as voice: VoiceActor.Voice = .Flo) {
+// use this method to speak and not wait for it to finish.
+// `voice` is an installed voice id (from Speaker.installedVoices) or "" for the
+// system default voice; a name that matches nothing installed speaks the default too.
+public func say(_ message: String, as voice: String = "") {
     Task {
         do {
             try await voiceActor.say(message, as: voice)
@@ -16,28 +18,35 @@ public func say(_ message: String, as voice: VoiceActor.Voice = .Flo) {
     }
 }
 
-// NSSpeechSynthesizer is used rather than AVSpeechSynthesizer because most
-// of the Voice cases (Albert, Bells, Trinoids, Zarvox...) are novelty voices
-// that AVSpeechSynthesizer does not expose.
+// NSSpeechSynthesizer is used rather than AVSpeechSynthesizer because most macOS
+// voices (Albert, Bells, Trinoids, Zarvox...) are novelty voices that
+// AVSpeechSynthesizer does not expose (see docs/decisions/0139-native-apis.md).
 @MainActor
 final class Speaker: NSObject, NSSpeechSynthesizerDelegate {
     static let shared = Speaker()
 
     private var continuation: CheckedContinuation<Void, Never>?
 
-    /// One synthesizer per voice name ("" = default voice), created lazily and reused.
+    /// One synthesizer per effective voice id ("" = default voice), created lazily
+    /// and reused. Keyed by the *resolved* id, so a stored voice that is later
+    /// uninstalled falls back to the default synthesizer on the next speak.
     private var synthesizers: [String: NSSpeechSynthesizer] = [:]
 
-    /// voice display name -> identifier. Built once per process (lazy statics are
-    /// thread-safe), outside the main actor. Call `warmVoiceCache()` at launch.
-    nonisolated static let voiceIdentifiers: [String: NSSpeechSynthesizer.VoiceName] = {
+    /// The voices installed on this Mac, deduplicated by id. Built once per process
+    /// (lazy statics are thread-safe), outside the main actor. Call
+    /// `warmVoiceCache()` at launch; the settings picker reads this list and never
+    /// enumerates the voices itself.
+    nonisolated static let installedVoices: [InstalledVoice] = {
         enumerationCount += 1
-        var map: [String: NSSpeechSynthesizer.VoiceName] = [:]
-        for id in NSSpeechSynthesizer.availableVoices {
-            let attrs = NSSpeechSynthesizer.attributes(forVoice: id)
-            if let name = attrs[.name] as? String, map[name] == nil { map[name] = id }
+        var seen = Set<String>()
+        var voices: [InstalledVoice] = []
+        for voice in NSSpeechSynthesizer.availableVoices {
+            let id = voice.rawValue
+            guard seen.insert(id).inserted else { continue }
+            let attrs = NSSpeechSynthesizer.attributes(forVoice: voice)
+            voices.append(InstalledVoice(id: id, name: (attrs[.name] as? String) ?? id))
         }
-        return map
+        return voices
     }()
 
     /// Test seam: how many times the voices were enumerated (written only inside
@@ -45,20 +54,34 @@ final class Speaker: NSObject, NSSpeechSynthesizerDelegate {
     nonisolated(unsafe) static var enumerationCount = 0
 
     nonisolated static func warmVoiceCache() {
-        Task.detached(priority: .utility) { _ = voiceIdentifiers }
+        Task.detached(priority: .utility) { _ = installedVoices }
+    }
+
+    /// The installed voice a stored name refers to, or nil for the system default.
+    /// Resolved on every call rather than cached with the stored value, so a voice
+    /// uninstalled after it was saved falls back without any setting changing.
+    nonisolated static func resolvedIdentifier(for stored: String) -> String? {
+        VoiceResolver.resolve(stored: stored,
+                              installed: installedVoices,
+                              preferredLanguages: Locale.preferredLanguages)
     }
 
     nonisolated static func voiceIdentifier(named name: String) -> NSSpeechSynthesizer.VoiceName? {
-        voiceIdentifiers[name]
+        resolvedIdentifier(for: name).map { NSSpeechSynthesizer.VoiceName(rawValue: $0) }
     }
 
-    private func synthesizer(for voiceName: String) -> NSSpeechSynthesizer {
-        if let s = synthesizers[voiceName] { return s }
-        let id = Self.voiceIdentifier(named: voiceName)
-        let s = NSSpeechSynthesizer(voice: id) ?? NSSpeechSynthesizer()
+    private func synthesizer(for storedVoice: String) -> NSSpeechSynthesizer {
+        let id = Self.resolvedIdentifier(for: storedVoice) ?? ""
+        if let s = synthesizers[id] { return s }
+        let s: NSSpeechSynthesizer
+        if id.isEmpty {
+            s = NSSpeechSynthesizer()
+        } else {
+            // an id that stopped resolving to a usable voice shares the default one
+            s = NSSpeechSynthesizer(voice: NSSpeechSynthesizer.VoiceName(rawValue: id)) ?? NSSpeechSynthesizer()
+        }
         s.delegate = self
-        // unknown names share the default synthesizer
-        synthesizers[voiceName] = s
+        synthesizers[id] = s
         return s
     }
 
@@ -88,102 +111,22 @@ public actor VoiceActor {
 
     private var isTalkingNow = false
 
-    private var messageQueue: [(String,Voice)] = []
-    
-    func say(_ message: String, as voice: Voice = .Flo) async throws {
+    private var messageQueue: [(String, String)] = []
+
+    func say(_ message: String, as voice: String = "") async throws {
         self.messageQueue.append((message, voice))
 
         if self.isTalkingNow { return }
 
-        self.isTalkingNow = true         
+        self.isTalkingNow = true
 
         while self.messageQueue.count > 0 {
             let (nextMessage, nextVoice) = self.messageQueue[0]
             self.messageQueue.removeFirst(1)
-            
-            await Speaker.shared.speak(nextMessage, voiceName: nextVoice.rawValue)
+
+            await Speaker.shared.speak(nextMessage, voiceName: nextVoice)
         }
-        
+
         self.isTalkingNow = false
-    }
-    
-    public enum Voice: String,
-                       Sendable,
-                       CaseIterable,
-                       Codable
-    { 
-        case Albert
-        case Alice
-        case Alva
-        case Amélie
-        case Amira
-        case Anna
-        case Bad
-        case Bahh
-        case Bells
-        case Boing
-        case Bubbles
-        case Carmit
-        case Cellos
-        case Damayanti
-        case Daniel
-        case Daria
-        case Eddy
-        case Ellen
-        case Flo
-        case Fred
-        case Good
-        case Grandma
-        case Grandpa
-        case Ioana
-        case Jacques
-        case Jester
-        case Joana
-        case Junior
-        case Kanya
-        case Karen
-        case Kathy
-        case Kyoko
-        case Lana
-        case Laura
-        case Lekha
-        case Lesya
-        case Linh
-        case Luciana
-        case Majed
-        case Meijia
-        case Melina
-        case Milena
-        case Moira
-        case Mónica
-        case Montse
-        case Nora
-        case Organ
-        case Paulina
-        case Ralph
-        case Reed
-        case Rishi
-        case Rocko
-        case Samantha
-        case Sandy
-        case Sara
-        case Satu
-        case Shelley
-        case Sinji
-        case Superstar
-        case Tessa
-        case Thomas
-        case Tina
-        case Tingting
-        case Trinoids
-        case Tünde
-        case Whisper
-        case Wobble
-        case Xander
-        case Yelda
-        case Yuna
-        case Zarvox
-        case Zosia
-        case Zuzana
     }
 }
