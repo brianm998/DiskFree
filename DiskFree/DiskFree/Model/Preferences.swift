@@ -20,8 +20,11 @@ public struct Preferences: Codable, Sendable {
     var showUsedSpace: Bool
     var soundVoiceOnWarnings: Bool
     var soundVoiceOnErrors: Bool
-    var warningVoice: VoiceActor.Voice
-    var errorVoice: VoiceActor.Voice
+    /// A voice id from `Speaker.installedVoices`, or "" for the system default.
+    /// Older files stored a voice name ("Ellen", "Bad"); the name is resolved to the
+    /// installed voice it names when the voice is spoken (see `VoiceResolver`).
+    var warningVoice: String
+    var errorVoice: String
     var legendFontSize: CGFloat
     var lowSpaceWarningThresholdGigs: UInt
     var lowSpaceErrorThresholdGigs: UInt // not used
@@ -41,8 +44,8 @@ public struct Preferences: Codable, Sendable {
         showUsedSpace = false
         soundVoiceOnWarnings = true
         soundVoiceOnErrors = true
-        warningVoice = .Ellen // random
-        errorVoice = .Ellen // random
+        warningVoice = "" // the system default voice, which exists on every Mac
+        errorVoice = ""
         legendFontSize = 24
         lowSpaceWarningThresholdGigs = 100
         lowSpaceErrorThresholdGigs = 20
@@ -91,8 +94,10 @@ public struct Preferences: Codable, Sendable {
         showUsedSpace = try c.decodeIfPresent(Bool.self, forKey: .showUsedSpace) ?? showUsedSpace
         soundVoiceOnWarnings = try c.decodeIfPresent(Bool.self, forKey: .soundVoiceOnWarnings) ?? soundVoiceOnWarnings
         soundVoiceOnErrors = try c.decodeIfPresent(Bool.self, forKey: .soundVoiceOnErrors) ?? soundVoiceOnErrors
-        warningVoice = try c.decodeIfPresent(VoiceActor.Voice.self, forKey: .warningVoice) ?? warningVoice
-        errorVoice = try c.decodeIfPresent(VoiceActor.Voice.self, forKey: .errorVoice) ?? errorVoice
+        // older files stored a voice name here as a plain JSON string; it decodes
+        // as-is and resolves to the installed voice when spoken
+        warningVoice = try c.decodeIfPresent(String.self, forKey: .warningVoice) ?? warningVoice
+        errorVoice = try c.decodeIfPresent(String.self, forKey: .errorVoice) ?? errorVoice
         legendFontSize = try c.decodeIfPresent(CGFloat.self, forKey: .legendFontSize) ?? legendFontSize
         lowSpaceWarningThresholdGigs = try c.decodeIfPresent(UInt.self, forKey: .lowSpaceWarningThresholdGigs) ?? lowSpaceWarningThresholdGigs
         lowSpaceErrorThresholdGigs = try c.decodeIfPresent(UInt.self, forKey: .lowSpaceErrorThresholdGigs) ?? lowSpaceErrorThresholdGigs

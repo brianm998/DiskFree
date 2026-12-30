@@ -37,6 +37,58 @@ struct PreferencesTests {
         #expect(q.legendFontSize == 24)
     }
 
+    @Test func defaultVoicesAreTheSystemDefault() {
+        let p = Preferences()
+        #expect(p.warningVoice == "")
+        #expect(p.errorVoice == "")
+    }
+
+    /// A file written by the version that offered the fixed list of voice names stored
+    /// "Ellen" and "Bad" as plain JSON strings. It must decode with every other
+    /// setting intact, and saving it again must be stable.
+    @Test func oldVoiceNameFileDecodesIntactAndResavesStably() throws {
+        var p = Preferences()
+        p.warningVoice = "Ellen"
+        p.errorVoice = "Bad"
+        p.localPollIntervalSeconds = 11
+        p.networkPollIntervalSeconds = 22
+        p.showUsedSpace = true
+        p.soundVoiceOnErrors = false
+        p.legendFontSize = 13
+        p.lowSpaceWarningThresholdGigs = 7
+        p.lowSpaceErrorThresholdGigs = 3
+        p.maxDataAgeMinutes = 99
+        let data = try JSONEncoder().encode(p)
+        let stored = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        #expect(stored["warningVoice"] as? String == "Ellen")
+        #expect(stored["errorVoice"] as? String == "Bad")
+
+        let q = try JSONDecoder().decode(Preferences.self, from: data)
+        #expect(q.warningVoice == "Ellen")
+        #expect(q.errorVoice == "Bad")
+        #expect(q.localPollIntervalSeconds == 11)
+        #expect(q.networkPollIntervalSeconds == 22)
+        #expect(q.showUsedSpace)
+        #expect(!q.soundVoiceOnErrors)
+        #expect(q.legendFontSize == 13)
+        #expect(q.lowSpaceWarningThresholdGigs == 7)
+        #expect(q.lowSpaceErrorThresholdGigs == 3)
+        #expect(q.maxDataAgeMinutes == 99)
+
+        // saving then loading again is stable: the same values, nothing lost
+        let resaved = try JSONEncoder().encode(q)
+        let r = try JSONDecoder().decode(Preferences.self, from: resaved)
+        let objQ = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        let objR = try JSONSerialization.jsonObject(with: resaved) as! [String: Any]
+        #expect(objQ.keys.sorted() == objR.keys.sorted())
+        for key in objQ.keys {
+            #expect(NSDictionary(dictionary: [key: objQ[key]!]).isEqual(to: [key: objR[key]!]),
+                    "resaved \(key)")
+        }
+        #expect(r.warningVoice == "Ellen")
+        #expect(r.errorVoice == "Bad")
+    }
+
     @Test func notJSONFailsToDecode() {
         #expect(throws: (any Error).self) {
             try JSONDecoder().decode(Preferences.self, from: Data("not json".utf8))
