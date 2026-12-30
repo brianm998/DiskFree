@@ -40,14 +40,15 @@ extension LocalProbeSeam {
     static func fake(mountOn: @escaping @Sendable (String) -> String,
                      capacity: @escaping @Sendable (String) -> (important: Int, opportunistic: Int)? = { _ in (900, 950) },
                      uuid: @escaping @Sendable (String) -> String? = { _ in nil },
-                     statfs: (@Sendable (String) -> Void)? = nil) -> LocalProbeSeam
+                     statfs: (@Sendable (String) -> Void)? = nil,
+                     free: Int = 800, total: Int = 1000) -> LocalProbeSeam
     {
         LocalProbeSeam(
             statfs: { path, ts in
                 statfs?(path)
                 return LocalStatfs(mountOn: mountOn(path),
-                                   size: SizeInfo(importantCapacity: 800, opportunisticCapacity: 800,
-                                                  totalCapacity: 1000, timestamp: ts))
+                                   size: SizeInfo(importantCapacity: free, opportunisticCapacity: free,
+                                                  totalCapacity: total, timestamp: ts))
             },
             capacity: capacity, uuid: uuid)
     }
@@ -128,6 +129,56 @@ struct LocalProbeTests {
         now.value += 60
         _ = try await m.recordLocalVolumeSizes()
         #expect(c.count == 2)
+    }
+
+    // macOS answers 0 for both important and opportunistic capacity on some
+    // healthy volumes (measured on an external APFS drive used as a Time
+    // Machine destination); the offset must not then read 0 bytes free.
+    @Test func zeroCapacityLookupOnVolumeWithFreeSpaceUsesStatfs() async throws {
+        let now = Locked(Date())
+        let m = Manager()
+        await m.setClock { now.value }
+        await m.setLocalProbe(.fake(mountOn: { $0 }, capacity: { _ in (0, 0) }))
+        await m.set(volumes: [vol("a", "/a")])
+        let records = try await m.recordLocalVolumeSizes()
+        #expect(records["/a"]?.last?.importantCapacity == 800)
+        #expect(records["/a"]?.last?.opportunisticCapacity == 800)
+    }
+
+    @Test func zeroOpportunisticLookupKeepsImportantCapacity() async throws {
+        let now = Locked(Date())
+        let m = Manager()
+        await m.setClock { now.value }
+        await m.setLocalProbe(.fake(mountOn: { $0 }, capacity: { _ in (900, 0) }))
+        await m.set(volumes: [vol("a", "/a")])
+        let records = try await m.recordLocalVolumeSizes()
+        #expect(records["/a"]?.last?.importantCapacity == 900)
+        #expect(records["/a"]?.last?.opportunisticCapacity == 900)
+    }
+
+    @Test func fullVolumeWithZeroCapacityLookupStillReportsZeroFree() async throws {
+        let now = Locked(Date())
+        let m = Manager()
+        await m.setClock { now.value }
+        await m.setLocalProbe(.fake(mountOn: { $0 }, capacity: { _ in (0, 0) }, free: 0))
+        await m.set(volumes: [vol("a", "/a")])
+        let records = try await m.recordLocalVolumeSizes()
+        #expect(records["/a"]?.last?.importantCapacity == 0)
+        #expect(records["/a"]?.last?.opportunisticCapacity == 0)
+    }
+
+    @Test func zeroCapacityLookupIsStoredAndRunsOncePerInterval() async throws {
+        let c = Counter()
+        let now = Locked(Date())
+        let m = Manager()
+        await m.setClock { now.value }
+        await m.setLocalProbe(.fake(mountOn: { $0 }, capacity: { _ in c.hit(); return (0, 0) }))
+        await m.set(volumes: [vol("a", "/a")])
+        _ = try await m.recordLocalVolumeSizes()
+        now.value += 4
+        let records = try await m.recordLocalVolumeSizes()
+        #expect(c.count == 1)
+        #expect(records["/a"]?.last?.importantCapacity == 800)
     }
 
     @Test func wrongMountPointRecordsNothingAndRequestsRelist() async throws {
