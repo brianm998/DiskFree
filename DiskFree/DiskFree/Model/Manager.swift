@@ -99,8 +99,8 @@ public actor Manager: Sendable {
     /// a poll time far ahead of or behind the guarded present, held until
     /// readings agree at it for an hour
     private var presentClaim: TimeInterval?
-    /// the last poll time a claim has seen: the present the app takes when
-    /// time turns out to have gone forward twice (decision 4539)
+    /// the last poll time that agreed with the claim: the present the app
+    /// takes when time turns out to have gone forward twice (decision 4539)
     private var claimLastReading: TimeInterval?
 
     /// Moves the app's guarded present with a poll's timestamp, with the same
@@ -117,9 +117,12 @@ public actor Manager: Sendable {
         let backward = VolumeHistory.backwardStep(pollInterval: interval)
         let tolerance = VolumeHistory.claimTolerance(pollInterval: interval)
         if let claim = presentClaim {
-            claimLastReading = max(claimLastReading ?? t, t)
             if t >= claim - tolerance,
                t <= VolumeHistory.confirmUpperBound(claim: claim, pollInterval: interval) {
+                // only a reading that agrees with the claim is one taken at
+                // the claimed time: one far past it may be a wrong clock, and
+                // must not become the present the claim leaves behind
+                claimLastReading = max(claimLastReading ?? t, t)
                 if t >= claim + VolumeHistory.confirmWindow {
                     // confirmed: readings agreed at the new time for an hour
                     presentClaim = nil

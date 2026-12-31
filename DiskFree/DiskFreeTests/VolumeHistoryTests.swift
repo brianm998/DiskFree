@@ -80,17 +80,17 @@ struct VolumeHistoryTests {
     @Test func bucketBoundariesAndRolls() {
         var h = VolumeHistory()
         h.appending(s(500, 100_000), pollInterval: 4)            // the newest sample
-        h.appending(s(400, 92_800), pollInterval: 4)             // age 2 h: a 1-minute bucket
+        h.appending(s(400, 92_800), pollInterval: 4, live: false)  // age 2 h: a 1-minute bucket
         #expect(h.bucketsMinute.count == 1)
         #expect(h.bucketsMinute[0].start == 92_760)
         #expect(h.bucketsMinute[0].minFree == 400 * Self.g)
         // another sample in the same cell absorbs into it
-        h.appending(s(300, 92_801), pollInterval: 4)
+        h.appending(s(300, 92_801), pollInterval: 4, live: false)
         #expect(h.bucketsMinute.count == 1)
         #expect(h.bucketsMinute[0].count == 2)
         #expect(h.bucketsMinute[0].minFree == 300 * Self.g)
         // the next cell opens a new bucket, completing the first
-        h.appending(s(500, 92_820), pollInterval: 4)
+        h.appending(s(500, 92_820), pollInterval: 4, live: false)
         #expect(h.bucketsMinute.count == 2)
         #expect(h.bucketsMinute[1].start == 92_820)
         // a migration sample aged past 24 hours is summarised into the
@@ -134,9 +134,9 @@ struct VolumeHistoryTests {
             h.appending(s(500, t), pollInterval: 4)
         }
         // a 1-minute bucket with a gap inside it (30 s between two samples)
-        h.appending(s(500, 96_360), pollInterval: 4)             // age 1 h: the 1-minute bucket
-        h.appending(s(500, 96_364), pollInterval: 4)             // 4 s later
-        h.appending(s(500, 96_394), pollInterval: 4)             // 30 s later: inside the gap rule
+        h.appending(s(500, 96_360), pollInterval: 4, live: false)  // age 1 h: the 1-minute bucket
+        h.appending(s(500, 96_364), pollInterval: 4, live: false)  // 4 s later
+        h.appending(s(500, 96_394), pollInterval: 4, live: false)  // 30 s later: inside the gap rule
         #expect(h.bucketsMinute.count == 1)
         #expect(h.bucketsMinute[0].hasGap)
         let entries = h.chartEntries(range: 3_600, now: 100_000, pollInterval: 4)
@@ -178,10 +178,10 @@ struct VolumeHistoryTests {
     @Test func clockMovingBackwardsUpdatesByTimestamp() {
         var h = VolumeHistory()
         h.appending(s(500, 100_000), pollInterval: 4)            // the newest sample
-        h.appending(s(400, 92_761), pollInterval: 4)             // age 2 h: a 1-minute bucket
+        h.appending(s(400, 92_761), pollInterval: 4, live: false)  // age 2 h: a 1-minute bucket
         #expect(h.newest == 100_000)
         // a sample inside the existing bucket, older than its last one
-        h.appending(s(300, 92_760), pollInterval: 4)
+        h.appending(s(300, 92_760), pollInterval: 4, live: false)
         #expect(h.newest == 100_000)            // the clock did not move back
         let b = h.bucketsMinute[0]
         #expect(b.count == 2)
@@ -499,10 +499,10 @@ struct VolumeHistoryTests {
     @Test func missingBucketCellIsInsertedInOrder() {
         var h = VolumeHistory()
         h.appending(s(500, 100_000), pollInterval: 4)     // the newest sample
-        h.appending(s(400, 92_800), pollInterval: 4)      // the cell 92_760
-        h.appending(s(350, 93_400), pollInterval: 4)      // the cell 93_360
+        h.appending(s(400, 92_800), pollInterval: 4, live: false)  // the cell 92_760
+        h.appending(s(350, 93_400), pollInterval: 4, live: false)  // the cell 93_360
         // a sample for the cell between them arrives out of order
-        h.appending(s(300, 92_820), pollInterval: 4)
+        h.appending(s(300, 92_820), pollInterval: 4, live: false)
         #expect(h.bucketsMinute.map(\.start) == [92_760, 92_820, 93_360])
         #expect(h.bucketsMinute.contains { $0.minFree == 300 * Self.g })
     }

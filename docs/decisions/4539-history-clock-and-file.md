@@ -40,6 +40,14 @@ always reaches the end of the raw tier whatever its timestamp, so the value
 shown is the reading taken last and not the one with the highest timestamp —
 but the present does not move and nothing is trimmed, rolled or removed.
 
+**For a live reading the step back is the raw window (an hour), not four
+hours.** The four hours are for samples read in from an older file (`seeded`,
+which passes `live: false`), whose late samples belong in the bucket of their
+age. A live reading one to four hours behind the present went into a bucket
+the same way and was not shown: after a clock had run three hours ahead for
+long enough to be confirmed and was then set right, the free space stood still
+for two hours. `live` is true unless a caller says otherwise.
+
 **Confirmation takes an hour of agreement, in either direction.** A claim is
 confirmed by a reading at the claimed time at least `confirmWindow` (an hour)
 past it and no further than one poll past that: readings that agree at the
@@ -69,7 +77,11 @@ tier of the session that just ended rolls into buckets instead of growing from
 session to session) and the new reading is judged against that present like any
 other. Without it, a machine that is awake for half an hour and away for eight
 hours deleted every session but the last: 450 of 2,700 readings survived, and
-the same rule the Manager's guarded present runs by. A claim *behind* the
+the same rule the Manager's guarded present runs by. Only a reading that agrees
+with the claim counts as one taken at the claimed time: the Manager used to
+count every poll, so ten right polls after a launch two hours after the last
+save and then one ten years ahead made the wrong time the present, and the
+stored history was gone. A claim *behind* the
 present is resolved as before, and a step back of some seconds (a time sync)
 changes nothing.
 

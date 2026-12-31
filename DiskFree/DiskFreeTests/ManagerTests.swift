@@ -842,6 +842,80 @@ struct TieredHistoryManagerTests {
         }
     }
 
+    /// Launched two hours after the last save, some right polls, then a clock
+    /// that is wrong for a moment (decision 4539): the right polls stand as a
+    /// claim ahead of the stored present, and the wrong time must not be taken
+    /// for the last reading of that claim.  Before, one reading ten years
+    /// ahead became the present and the stored history was gone.
+    @Test func aWrongClockSoonAfterLaunchKeepsTheStoredHistory() async throws {
+        for (good, wrong) in [(0, 1), (10, 1), (10, 3), (50, 1)] {
+            let dir = try tempDir()
+            let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+            let clock = Locked(t0)
+            let before = try await firstRunSaved(to: dir, clock: clock)
+            var now = t0.addingTimeInterval(3600 + 7200)
+            clock.value = now
+            let m = await manager(clock: clock, dir: dir)
+            await m.setPollIntervals(local: 60, network: 30)
+            // a drive in the file that is not connected: only the ageing,
+            // which runs on the guarded present, can take its history
+            await m.set(volumes: [])
+            await m.loadStoredLocalVolumeRecords()
+            for _ in 0..<good {
+                now = now.addingTimeInterval(60)
+                clock.value = now
+                _ = try await m.recordLocalVolumeSizes()
+            }
+            for i in 0..<wrong {
+                clock.value = now.addingTimeInterval(10 * 365 * 86_400 + Double(i) * 60)
+                _ = try await m.recordLocalVolumeSizes()
+            }
+            for _ in 0..<130 {              // right again, past the hour
+                now = now.addingTimeInterval(60)
+                clock.value = now
+                _ = try await m.recordLocalVolumeSizes()
+            }
+            let kept = await m.localVolumeHistories()["/disk"]?.representedReadings ?? 0
+            #expect(before > 0)
+            #expect(kept == before, "\(good) right polls, then \(wrong) wrong")
+        }
+    }
+
+    /// A clock one and a half to three hours ahead for longer than the hour
+    /// that confirms it, then right again (decision 4539): the first right
+    /// reading is the value shown, for a local volume and for a share.
+    /// Before, a live reading one to four hours behind the present went into a
+    /// bucket and the free space stood still until the time had caught up.
+    @Test func aClockSetBackSomeHoursShowsTheNextReading() async throws {
+        let jumps: [TimeInterval] = [5400, 7200, 3 * 3600, 5 * 3600]
+        for ahead in jumps {
+            let clock = Locked(Date(timeIntervalSince1970: 1_700_000_000))
+            let free = Locked(500 * Self.g)
+            let m = await manager(clock: clock, dir: try tempDir(), free: free)
+            await m.setPollIntervals(local: 60, network: 60)
+            var now = clock.value
+            func poll(_ offset: TimeInterval) async throws {
+                now = now.addingTimeInterval(60)
+                clock.value = now.addingTimeInterval(offset)
+                _ = try await m.recordLocalVolumeSizes()
+                _ = try await m.recordNetworkVolumeSizes()
+            }
+            for _ in 0..<120 { try await poll(0) }
+            for _ in 0..<90 { try await poll(ahead) }
+            free.value = 100 * Self.g
+            for i in 0..<240 {
+                try await poll(0)
+                let local = try #require(await m.localVolumeHistories()["/disk"])
+                let share = try #require(await m.networkVolumeHistories()["/mnt/share"])
+                guard local.raw.last?.importantCapacity == 100 * Self.g,
+                      share.raw.last?.importantCapacity == 100 * Self.g else {
+                    Issue.record("\(ahead) s ahead: poll \(i) shows an old value")
+                    break
+                }
+            }
+        }
+    }
+
     /// Launched five days after the last save with a right clock (decision
     /// 4539, round 3 I): nothing ages until readings agree at the new time for
     /// an hour, and then the history ages.
@@ -903,5 +977,12 @@ struct TieredHistoryManagerTests {
         }
         #expect(try await run(days: 32 * 86_400) == 0)
         #expect(try await run(days: 5 * 86_400) == 1)
+    }
+}
+
+private extension VolumeHistory {
+    /// how many readings the stored entries stand for, summarised or not
+    var representedReadings: Int {
+        raw.count + (bucketsMinute + bucketsTenMinute + bucketsHour).reduce(0) { $0 + $1.count }
     }
 }

@@ -449,7 +449,7 @@ public struct VolumeHistory: Codable, Sendable {
                               pollInterval: TimeInterval) -> VolumeHistory {
         var h = VolumeHistory()
         for s in samples.sorted(by: { $0.timestamp < $1.timestamp }) {
-            h.appending(s, pollInterval: pollInterval)
+            h.appending(s, pollInterval: pollInterval, live: false)
         }
         return h
     }
@@ -492,9 +492,15 @@ public struct VolumeHistory: Codable, Sendable {
     /// always reaches the end of the raw tier while it is within the raw
     /// window of the present, or while the store is holding a reading taken
     /// with a wrong time, so the reading taken last is the one shown.
+    ///
+    /// `live` is false only for samples that were taken earlier and are being
+    /// read in (`seeded`): those may be hours late and belong in the bucket of
+    /// their age.  A live reading behind the raw window is a clock that was
+    /// set back, and is held and shown like any other jump (decision 4539).
     @discardableResult
     public mutating func appending(_ sample: SizeInfo,
-                                   pollInterval: TimeInterval) -> Int {
+                                   pollInterval: TimeInterval,
+                                   live: Bool = true) -> Int {
         let t = sample.timestamp
         // decision 4512's rule, measured on the samples as they are taken: a
         // spacing of more than three poll intervals, and more than three times
@@ -508,7 +514,7 @@ public struct VolumeHistory: Codable, Sendable {
         } ?? false
         spacingBefore = spacing
         previousSampleAt = t
-        let outcome = clockStep(to: t, pollInterval: pollInterval)
+        let outcome = clockStep(to: t, pollInterval: pollInterval, live: live)
         var opened = 0
 
         if t >= (newest ?? t) - Self.rawWindow || unconfirmed != nil {
@@ -606,7 +612,8 @@ public struct VolumeHistory: Codable, Sendable {
     /// A backward confirmation takes the new time as the present and removes
     /// the entries later than it.  A step of some seconds changes nothing.
     private mutating func clockStep(to t: TimeInterval,
-                                    pollInterval: TimeInterval) -> ClockOutcome {
+                                    pollInterval: TimeInterval,
+                                    live: Bool = false) -> ClockOutcome {
         guard newest != nil else {
             // the first reading of a run, or of a file just loaded: it is the
             // present, and anything stored after it (a file whose newest a
@@ -618,7 +625,9 @@ public struct VolumeHistory: Codable, Sendable {
         }
         var present = newest ?? t
         let forward = Self.forwardStep(pollInterval: pollInterval)
-        let backward = Self.backwardStep(pollInterval: pollInterval)
+        // a live reading behind the raw window would go into a bucket and not
+        // be shown, so for one the step back is the raw window itself
+        let backward = live ? Self.rawWindow : Self.backwardStep(pollInterval: pollInterval)
         let tolerance = Self.claimTolerance(pollInterval: pollInterval)
 
         if let claim = unconfirmed {
