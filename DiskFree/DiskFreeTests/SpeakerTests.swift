@@ -12,4 +12,11 @@ struct SpeakerTests {
     @Test func unknownVoiceHasNoIdentifier() {
         #expect(Speaker.voiceIdentifier(named: "No Such Voice") == nil)
     }
+
+    /// The test volumes are always low on space; nobody at the Mac should hear about it.
+    @Test @MainActor func nothingIsSpokenWhileHostingTests() async {
+        let before = Speaker.shared.silencedCount
+        await Speaker.shared.speak("Low Disk Space Warning.", voiceName: "")
+        #expect(Speaker.shared.silencedCount > before)
+    }
 }
