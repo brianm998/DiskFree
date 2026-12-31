@@ -53,12 +53,25 @@ it wakes, not before. A backward confirmation takes the new time as the
 present and removes the entries later than it.
 
 **When the clock comes back before the hour is up, the readings taken with
-the wrong time are removed** (a reading outside the claimed time and its poll
-tolerance is the clock being back) and the rest of the history is as if they
-had not been there. The readings taken with a wrong time are the ones held in
-the raw tier while the claim stands, so removing them cannot touch a bucket:
-a sample later than the present never enters a bucket, and one that far
-behind is held like the rest until the claim resolves.
+the wrong time are removed** and the rest of the history is as if they had not
+been there. The readings taken with a wrong time are the ones held in the raw
+tier while the claim stands, so removing them cannot touch a bucket: a sample
+later than the present never enters a bucket, and one that far behind is held
+like the rest until the claim resolves.
+
+**Readings held ahead of the present are removed only when the clock goes
+back**, that is a reading that arrives before `claim - tolerance`. A reading
+later than the end of the claimed hour is not the clock coming back: it is
+time going forward twice — the Mac was away for longer than the claimed hour
+and came back at a later time — and there the claim was real. The last reading
+taken at the claimed time is the present, the store ages against it (so the raw
+tier of the session that just ended rolls into buckets instead of growing from
+session to session) and the new reading is judged against that present like any
+other. Without it, a machine that is awake for half an hour and away for eight
+hours deleted every session but the last: 450 of 2,700 readings survived, and
+the same rule the Manager's guarded present runs by. A claim *behind* the
+present is resolved as before, and a step back of some seconds (a time sync)
+changes nothing.
 
 A step back of some seconds (a time sync) changes nothing.
 
@@ -66,6 +79,27 @@ The saved file may already hold a `newest` in the future. Loading it and
 adding present readings recovers: the readings are shown at once, and an hour
 of them takes the present down to the real time; the history from before the
 file's wrong `newest` is kept.
+
+## What the chart draws
+
+The chart, its `ChartGuard` key and everything else that draws read
+`VolumeHistory.lastReadingTime` — the last raw sample's timestamp, or `newest`
+when the raw tier is empty — as "now". `newest` is the store's present, a clock
+that jumped holds it still for the hour a claim stands, and a chart that read
+it stood still for all of it: an hour after a wake or a relaunch its last point
+was 121 minutes old, and it jumped to the present when the claim resolved. The
+present is for ageing alone. Held readings are drawn like any other.
+
+## The present when the app starts
+
+`Manager.guardedPresent` is nil at launch, so the first poll of a run set it
+with no guard and aged every stored history against it: three polls with a
+clock ten years ahead emptied the file (2,282 stored entries became 0). The
+guarded present now **starts at the highest `newest` of the stored histories**,
+local and network alike, when they load, so the first poll is judged like any
+other; only with no stored history does the first poll set it. While a claim is
+held the Manager ages nothing at all: the present the histories would be aged
+against is not known yet.
 
 ## The raw tier
 
@@ -76,6 +110,17 @@ future sample in the tier it rolled nearly all of it at once, the future
 sample opening a bucket cell in the future that then dropped every sample
 after it. A missing bucket cell between stored ones is opened in order rather
 than dropped.
+
+**After a reading that is an ordinary step — no claim held — the raw tier holds
+no reading later than `newest + forwardStep`.** A restart during a wrong clock
+used to break that: the future readings were in the tier, the roll and the
+removal both scanned from its front, and both stopped at the first of them, so
+the tier grew without a bound (21,675 samples and counting after one day of
+correct polling). The removal filters the whole tier, the roll takes every aged
+sample while the tier may hold one out of order (in the same batch, so the work
+per poll stays bounded), and a flag set when such a reading is appended, when a
+file is decoded or when stores are merged is what makes those scans run — they
+do not run on every poll of a healthy store.
 
 ## The file
 

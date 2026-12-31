@@ -41,7 +41,18 @@ import Foundation
    not been there;
  - a backward confirmation takes the new time as the present and removes the
    entries later than it;
+ - when the time goes forward twice — a reading arrives past the end of the
+   claimed hour, so the Mac was away and came back at a later time — the claim
+   was real: the last reading taken at the claimed time is the present, the
+   store ages against it and the new reading is judged against it like any
+   other.  Readings held ahead of the present are removed only when the clock
+   goes back (decision 4539);
  - a small step (a time sync of some seconds) changes nothing.
+
+ The store's own present is for ageing.  What the chart draws is the time of
+ the last reading (`lastReadingTime`), which moves with every reading however
+ the clock behaved: after a wake the chart follows the readings, not the
+ present the store is still holding (decision 4539).
 
  Every caller passes the poll interval the loop really runs at, and no
  default lets one leave it out.  A sample is judged by decision 4512's rule
@@ -284,6 +295,26 @@ public struct VolumeHistory: Codable, Sendable {
     /// timestamp stored; nil while empty
     public var newest: TimeInterval?
 
+    /// The time of the last reading taken: the last raw sample's timestamp,
+    /// or the store's present when the raw tier is empty.
+    ///
+    /// Everything that draws uses this as "now" (decision 4539): `newest` is
+    /// the store's own present, which a held claim keeps still for an hour
+    /// while the readings taken with a wrong time are shown, so a chart that
+    /// read it stood still for the first hour after every wake or relaunch.
+    /// `newest` is only for ageing.
+    public var lastReadingTime: TimeInterval? {
+        raw.last?.timestamp ?? newest
+    }
+
+    /// true when the raw tier may hold a reading a wrong clock left past the
+    /// store's present.  Set when such a reading is appended, when a file is
+    /// decoded and when stores are merged, and cleared by the removal that
+    /// runs on the next ordinary step: the tier is normally in time order, so
+    /// the scans that have to look past its front run only after a fault
+    /// rather than on every poll (decision 4539).
+    private var mayHoldFutureRaw = false
+
     /// whether each raw sample arrived after a gap (decision 4512's rule,
     /// measured when the sample was taken): the answer travels with the sample
     /// into the bucket it is summarised into, so a sample the old, longer
@@ -329,6 +360,21 @@ public struct VolumeHistory: Codable, Sendable {
         bucketsTenMinute = try c.decodeIfPresent([HistoryBucket].self, forKey: .bucketsTenMinute) ?? []
         bucketsHour = try c.decodeIfPresent([HistoryBucket].self, forKey: .bucketsHour) ?? []
         newest = try c.decodeIfPresent(TimeInterval?.self, forKey: .newest) ?? nil
+        noteStoredFutureRaw()
+    }
+
+    /// Marks the raw tier as one that may hold a reading a wrong clock left
+    /// past the store's present: the file's `newest` may itself be in the
+    /// future, or samples stored while a claim was held may sit past it.  The
+    /// scan runs once, where the file is read; the removal it stands for runs
+    /// on the first ordinary step after that.
+    private mutating func noteStoredFutureRaw() {
+        guard !raw.isEmpty else { mayHoldFutureRaw = false; return }
+        if let newest {
+            mayHoldFutureRaw = raw.contains { $0.timestamp > newest + Self.rawWindow }
+        } else {
+            mayHoldFutureRaw = true
+        }
     }
 
     /// Decodes one stored volume — one value of a file already parsed into
@@ -346,6 +392,7 @@ public struct VolumeHistory: Codable, Sendable {
         h.bucketsTenMinute = Self.skippingDamaged(object["bucketsTenMinute"], HistoryBucket.self, "10-minute bucket")
         h.bucketsHour = Self.skippingDamaged(object["bucketsHour"], HistoryBucket.self, "1-hour bucket")
         if let n = object["newest"] as? NSNumber { h.newest = n.doubleValue }
+        h.noteStoredFutureRaw()
         return h
     }
 
@@ -418,6 +465,7 @@ public struct VolumeHistory: Codable, Sendable {
         out.bucketsHour = mergeCells(a.bucketsHour, b.bucketsHour)
         let newest = max(a.newest ?? 0, b.newest ?? 0)
         out.newest = newest == 0 ? nil : newest
+        out.mayHoldFutureRaw = a.mayHoldFutureRaw || b.mayHoldFutureRaw
         return out
     }
 
@@ -472,6 +520,7 @@ public struct VolumeHistory: Codable, Sendable {
             // bucket like any other once the new time is confirmed.
             raw.append(sample)
             rawGaps.append(gapped)
+            noteFutureRaw(sample, pollInterval: pollInterval)
         } else {
             // an old sample (migration, or a clock that moved backwards a
             // step too small to be a claim): summarise it into the bucket its
@@ -481,6 +530,12 @@ public struct VolumeHistory: Codable, Sendable {
 
         if outcome == .proceed {
             let present = newest ?? t
+            // after a reading that is an ordinary step, no claim held, the raw
+            // tier holds no reading later than the present by more than a
+            // forward step: the ones a wrong clock left are removed, before
+            // they can stop the roll that ages the tier (decision 4539)
+            removeFutureRawSamples(upperBound: present
+                                    + Self.forwardStep(pollInterval: pollInterval))
             opened += rollAgedRaw(now: present)
             // buckets that have aged past their tier roll into the coarser one
             opened += rollMinuteBuckets(now: present)
@@ -540,11 +595,19 @@ public struct VolumeHistory: Codable, Sendable {
     /// back before the hour is up, the readings taken with the wrong time are
     /// removed and the store goes on as if they had not been there.
     ///
+    /// Readings held ahead of the present are removed only when the clock goes
+    /// **back**.  A reading later than the end of the claimed hour is time
+    /// going forward twice — the Mac was away for the claimed hour's length
+    /// and came back at a later time — and there the claim was real: the last
+    /// reading taken at the claimed time is the present, the store ages
+    /// against it and the new reading is judged against that present.  A
+    /// claim behind the present is resolved as before.
+    ///
     /// A backward confirmation takes the new time as the present and removes
     /// the entries later than it.  A step of some seconds changes nothing.
     private mutating func clockStep(to t: TimeInterval,
                                     pollInterval: TimeInterval) -> ClockOutcome {
-        guard let present = newest else {
+        guard newest != nil else {
             // the first reading of a run, or of a file just loaded: it is the
             // present, and anything stored after it (a file whose newest a
             // wrong clock left in the future) goes
@@ -553,13 +616,14 @@ public struct VolumeHistory: Codable, Sendable {
             if storedCount > 0 { removeEntriesLaterThan(t) }
             return .proceed
         }
+        var present = newest ?? t
         let forward = Self.forwardStep(pollInterval: pollInterval)
         let backward = Self.backwardStep(pollInterval: pollInterval)
         let tolerance = Self.claimTolerance(pollInterval: pollInterval)
 
         if let claim = unconfirmed {
-            if t >= claim - tolerance,
-               t <= Self.confirmUpperBound(claim: claim, pollInterval: pollInterval) {
+            let upper = Self.confirmUpperBound(claim: claim, pollInterval: pollInterval)
+            if t >= claim - tolerance, t <= upper {
                 if t >= claim + Self.confirmWindow {
                     // confirmed: readings agreed at the new time for an hour.
                     // A claim behind the present was a clock that was set
@@ -575,11 +639,40 @@ public struct VolumeHistory: Codable, Sendable {
                 // and nothing ages
                 return .held
             }
-            // the clock is back (or jumped somewhere else): the readings
-            // taken with the wrong time go, and the store goes on
-            removeWrongTimeEntries(claim: claim, aheadOfPresent: claim > present,
-                                   pollInterval: pollInterval)
-            unconfirmed = nil
+            if t < claim - tolerance {
+                // the clock went back (or jumped somewhere else): the readings
+                // taken with the wrong time go, and the store goes on
+                removeWrongTimeEntries(claim: claim, aheadOfPresent: claim > present,
+                                       pollInterval: pollInterval)
+                unconfirmed = nil
+            } else if claim < present {
+                // a claim behind the present, resolved from the far side: as
+                // before, the readings taken with the wrong time go and the
+                // new reading is judged against the present
+                removeWrongTimeEntries(claim: claim, aheadOfPresent: false,
+                                       pollInterval: pollInterval)
+                unconfirmed = nil
+            } else {
+                // time went forward twice: the claim was real, the Mac was
+                // away and came back at a later time.  The last reading taken
+                // at the claimed time is the present; the store ages against
+                // it, and the new reading is judged against it like any other.
+                let adopted = lastHeldReading(claim: claim, upper: upper) ?? claim
+                newest = adopted
+                unconfirmed = nil
+                present = adopted
+                if t > adopted + forward {
+                    // the new reading is itself a step ahead of that present:
+                    // it is held, and the ageing of the last claim still runs,
+                    // so the held tier does not grow from session to session
+                    _ = rollAgedRaw(now: adopted)
+                    _ = rollMinuteBuckets(now: adopted)
+                    _ = rollTenMinuteBuckets(now: adopted)
+                    trimHourBuckets(now: adopted)
+                    unconfirmed = t
+                    return .held
+                }
+            }
         }
 
         if t < present - backward {
@@ -599,6 +692,13 @@ public struct VolumeHistory: Codable, Sendable {
         // at the newest reading, so a time sync of some seconds changes nothing
         newest = max(present, t)
         return .proceed
+    }
+
+    /// The last reading the store is holding at a claimed time: the newest of
+    /// them in the order the readings were taken.  Nil when the raw tier holds
+    /// none (a relaunch keeps no claim, so this is the claim itself).
+    private func lastHeldReading(claim: TimeInterval, upper: TimeInterval) -> TimeInterval? {
+        raw.last { $0.timestamp >= claim && $0.timestamp <= upper }?.timestamp
     }
 
     /// Removes the readings taken with a wrong time: the entries a claim that
@@ -630,20 +730,29 @@ public struct VolumeHistory: Codable, Sendable {
         }
         raw = keptRaw
         rawGaps = keptGaps
+        // whatever the claim left is gone with it; a reading appended at a
+        // wrong time again sets the mark
+        mayHoldFutureRaw = false
     }
 
     /// Removes everything stored after `t`: a clock that was set back took
-    /// those entries with a time that never was.
+    /// those entries with a time that never was.  The whole tier is filtered,
+    /// not only its front: a wrong clock leaves readings out of time order,
+    /// and a front scan stops at the first of them (decision 4539).
     private mutating func removeEntriesLaterThan(_ t: TimeInterval) {
         syncRawGaps()
-        var kept = 0
-        while kept < raw.count, raw[kept].timestamp <= t { kept += 1 }
-        if kept < raw.count {
-            // the entries later than the new present are the ones a clock that
-            // was set back took with a time that never was
-            rawGaps.removeLast(raw.count - kept)
-            raw.removeLast(raw.count - kept)
+        var keptRaw: [SizeInfo] = []
+        var keptGaps: [Bool] = []
+        keptRaw.reserveCapacity(raw.count)
+        keptGaps.reserveCapacity(rawGaps.count)
+        for (i, sample) in raw.enumerated() {
+            if sample.timestamp > t { continue }
+            keptRaw.append(sample)
+            keptGaps.append(i < rawGaps.count ? rawGaps[i] : false)
         }
+        raw = keptRaw
+        rawGaps = keptGaps
+        mayHoldFutureRaw = false
         bucketsMinute.removeAll { $0.start >= t }
         bucketsTenMinute.removeAll { $0.start >= t }
         bucketsHour.removeAll { $0.start >= t }
@@ -667,6 +776,39 @@ public struct VolumeHistory: Codable, Sendable {
         for i in bucketsHour.indices { bucketsHour[i].hasGap = false }
     }
 
+    /// Marks the raw tier as one that may hold a reading a wrong clock left
+    /// past the store's present, so the removal and the roll that have to look
+    /// past the tier's front run for it (decision 4539).
+    private mutating func noteFutureRaw(_ sample: SizeInfo, pollInterval: TimeInterval) {
+        if sample.timestamp > (newest ?? sample.timestamp)
+            + Self.forwardStep(pollInterval: pollInterval) {
+            mayHoldFutureRaw = true
+        }
+    }
+
+    /// Removes the readings a wrong clock left past `upperBound`.  After a
+    /// reading that is an ordinary step — no claim held — the raw tier holds no
+    /// reading later than the present by more than a forward step; a restart
+    /// during a wrong clock used to leave the future readings in the tier for
+    /// ever, and they stopped both the roll and the removal at the front of
+    /// it, so the tier grew without a bound.
+    private mutating func removeFutureRawSamples(upperBound: TimeInterval) {
+        guard mayHoldFutureRaw else { return }
+        mayHoldFutureRaw = false
+        syncRawGaps()
+        var keptRaw: [SizeInfo] = []
+        var keptGaps: [Bool] = []
+        keptRaw.reserveCapacity(raw.count)
+        keptGaps.reserveCapacity(rawGaps.count)
+        for (i, sample) in raw.enumerated() {
+            if sample.timestamp > upperBound { continue }
+            keptRaw.append(sample)
+            keptGaps.append(i < rawGaps.count ? rawGaps[i] : false)
+        }
+        raw = keptRaw
+        rawGaps = keptGaps
+    }
+
     /// keeps the gap flags of the raw tier in step with the samples: a store
     /// built by merging two of them, or decoded from a file that has no flags,
     /// has none to give a rolled sample
@@ -683,6 +825,11 @@ public struct VolumeHistory: Codable, Sendable {
     /// time order) and at most one batch leaves per poll, so the work stays
     /// bounded at any poll interval.  Samples inside the raw window are never
     /// rolled: only the age puts them out, never the size of the tier.
+    ///
+    /// A tier a wrong clock left out of time order (a reading in the future,
+    /// kept there while the claim stood) would stop the scan at the first
+    /// young sample for ever, so while the tier may hold such a reading every
+    /// aged sample is taken, in the same batch (decision 4539).
     private mutating func rollAgedRaw(now: TimeInterval) -> Int {
         guard !raw.isEmpty else { return 0 }
         let cutoff = now - Self.rawWindow
@@ -695,13 +842,41 @@ public struct VolumeHistory: Codable, Sendable {
         // it have aged too.
         var cut = 0
         while cut < raw.count, raw[cut].timestamp < cutoff { cut += 1 }
-        guard cut > 0 else { return 0 }
-        cut = min(cut, batch)
-        syncRawGaps()
-        let aged = Array(raw.prefix(cut))
-        let agedGaps = Array(rawGaps.prefix(cut))
-        raw.removeFirst(cut)
-        rawGaps.removeFirst(cut)
+        var aged: [SizeInfo]
+        var agedGaps: [Bool]
+        if cut > 0 {
+            cut = min(cut, batch)
+            syncRawGaps()
+            aged = Array(raw.prefix(cut))
+            agedGaps = Array(rawGaps.prefix(cut))
+            raw.removeFirst(cut)
+            rawGaps.removeFirst(cut)
+        } else if mayHoldFutureRaw {
+            // out of time order: the aged ones are not only the front
+            syncRawGaps()
+            var taken = 0
+            aged = []
+            agedGaps = []
+            var keptRaw: [SizeInfo] = []
+            var keptGaps: [Bool] = []
+            keptRaw.reserveCapacity(raw.count)
+            keptGaps.reserveCapacity(rawGaps.count)
+            for (i, sample) in raw.enumerated() {
+                if sample.timestamp < cutoff, taken < batch {
+                    aged.append(sample)
+                    agedGaps.append(i < rawGaps.count ? rawGaps[i] : false)
+                    taken += 1
+                } else {
+                    keptRaw.append(sample)
+                    keptGaps.append(i < rawGaps.count ? rawGaps[i] : false)
+                }
+            }
+            guard taken > 0 else { return 0 }
+            raw = keptRaw
+            rawGaps = keptGaps
+        } else {
+            return 0
+        }
         var opened = 0
         for (s, gapped) in zip(aged, agedGaps) {
             opened += routeToBucket(s, now: now, gapped: gapped)

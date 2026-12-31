@@ -99,26 +99,48 @@ public actor Manager: Sendable {
     /// a poll time far ahead of or behind the guarded present, held until
     /// readings agree at it for an hour
     private var presentClaim: TimeInterval?
+    /// the last poll time a claim has seen: the present the app takes when
+    /// time turns out to have gone forward twice (decision 4539)
+    private var claimLastReading: TimeInterval?
 
     /// Moves the app's guarded present with a poll's timestamp, with the same
     /// rules a store's own clock step runs (decision 4539).
+    ///
+    /// A claim ahead of the present is removed only when the clock goes
+    /// **back**.  A poll later than the end of the claimed hour is time going
+    /// forward twice — the Mac was away and came back at a later time — and
+    /// there the claim was real: the last reading taken at the claimed time is
+    /// the present, and the new reading is judged against it like any other.
     private func updateGuardedPresent(_ t: TimeInterval) {
         let interval = max(localPollInterval, networkPollInterval)
         let forward = VolumeHistory.forwardStep(pollInterval: interval)
         let backward = VolumeHistory.backwardStep(pollInterval: interval)
         let tolerance = VolumeHistory.claimTolerance(pollInterval: interval)
         if let claim = presentClaim {
+            claimLastReading = max(claimLastReading ?? t, t)
             if t >= claim - tolerance,
                t <= VolumeHistory.confirmUpperBound(claim: claim, pollInterval: interval) {
                 if t >= claim + VolumeHistory.confirmWindow {
                     // confirmed: readings agreed at the new time for an hour
                     presentClaim = nil
+                    claimLastReading = nil
                     guardedPresent = t
                 }
                 return
             }
-            // the wrong time passed: the present stays where it was
-            presentClaim = nil
+            if t < claim - tolerance || claim < (guardedPresent ?? claim) {
+                // the clock went back, or a claim behind the present as
+                // before: the present stays where it was
+                presentClaim = nil
+                claimLastReading = nil
+            } else {
+                // time went forward twice: the claim was real, and the last
+                // reading taken at the claimed time is the present
+                let adopted = max(claimLastReading ?? claim, claim)
+                presentClaim = nil
+                claimLastReading = nil
+                guardedPresent = max(guardedPresent ?? adopted, adopted)
+            }
         }
         guard let present = guardedPresent else {
             guardedPresent = t
@@ -126,9 +148,26 @@ public actor Manager: Sendable {
         }
         if t > present + forward || t < present - backward {
             presentClaim = t
+            claimLastReading = t
             return
         }
         guardedPresent = max(present, t)
+    }
+
+    /// The guarded present starts at the highest `newest` of the stored
+    /// histories, local and network alike (decision 4539): a clock that is
+    /// wrong when the app starts is then judged like any other poll, and the
+    /// first poll of a run does not age every stored history at a wrong time.
+    /// Only with no stored history does the first poll set it.
+    private func seedGuardedPresentFromStoredHistories() {
+        let stored = [localHistories.values.compactMap(\.newest).max(),
+                      networkHistories.values.compactMap(\.newest).max()]
+            .compactMap { $0 }
+            .max()
+        guard let stored else { return }
+        guardedPresent = max(guardedPresent ?? stored, stored)
+        presentClaim = nil
+        claimLastReading = nil
     }
 
     // test seams: the clock, and where network records are kept
@@ -224,6 +263,7 @@ public actor Manager: Sendable {
                 }
 
                 localHistories = initial
+                seedGuardedPresentFromStoredHistories()
                 Log.persistence.info("loaded stored records \(initial.count, privacy: .public)")
             }
         } catch {
@@ -249,6 +289,7 @@ public actor Manager: Sendable {
                 lastAging = nil
 
                 networkHistories = stored
+                seedGuardedPresentFromStoredHistories()
                 Log.persistence.info("loaded stored records \(stored.count, privacy: .public)")
 
                 return networkHistories.mapValues { $0.raw }
@@ -292,8 +333,10 @@ public actor Manager: Sendable {
     private func ageHistoriesIfDue(now: TimeInterval) {
         updateGuardedPresent(now)
         // the schedule runs on the guarded present, so a wrong clock ahead
-        // neither parks the schedule in the future nor ages anything
-        guard let present = guardedPresent else { return }
+        // neither parks the schedule in the future nor ages anything, and while
+        // a claim is held nothing is aged at all: the present of the store it
+        // would age them against is not known yet (decision 4539)
+        guard presentClaim == nil, let present = guardedPresent else { return }
         if let last = lastAging, present - last < Self.agingInterval { return }
         lastAging = present
         ageHistories(now: present)

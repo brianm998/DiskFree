@@ -764,6 +764,113 @@ struct TieredHistoryManagerTests {
         #expect(disk.bucketsMinute.allSatisfy { $0.start < (disk.newest ?? 0) })
     }
 
+    /// A first run: an hour of samples at 60 s, saved to `dir`, and how many
+    /// entries the store held.
+    func firstRunSaved(to dir: URL, clock: Locked<Date>) async throws -> Int {
+        let m = Manager()
+        await m.setRecordDirectory(dir)
+        await m.setClock { clock.value }
+        await m.setLocalProbe(.fake(mountOn: { $0 },
+                                    capacity: { _ in (500 * Self.g, 500 * Self.g) },
+                                    free: 500 * Self.g, total: 1000 * Self.g))
+        await m.set(volumes: [Self.vol("disk", "/disk")])
+        await m.setPollIntervals(local: 60, network: 30)
+        var now = clock.value
+        for _ in 0..<60 {
+            now = now.addingTimeInterval(60)
+            clock.value = now
+            _ = try await m.recordLocalVolumeSizes()
+        }
+        let histories = await m.localVolumeHistories()
+        let keeper = try #require(HistoryRecordKeeper.local(directory: dir))
+        try await keeper.save(records: histories)
+        return try #require(histories["/disk"]).storedCount
+    }
+
+    /// Short sessions eight hours apart, through the real Manager (decision
+    /// 4539, round 3 G): the guarded present takes the last reading of the
+    /// session that just ended when the next one starts later than the claim
+    /// it left held, and every reading is counted in the store.
+    @Test func shortSessionsEightHoursApartKeepEveryReading() async throws {
+        let dir = try tempDir()
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = Locked(t0)
+        let m = await manager(clock: clock, dir: dir)
+        await m.setPollIntervals(local: 60, network: 30)
+        var now = t0
+        let readings = 6 * 30
+        for _ in 0..<6 {
+            for _ in 0..<30 {                      // a thirty-minute session
+                now = now.addingTimeInterval(60)
+                clock.value = now
+                _ = try await m.recordLocalVolumeSizes()
+            }
+            now = now.addingTimeInterval(8 * 3600)  // away for eight hours
+            clock.value = now
+            _ = try await m.recordLocalVolumeSizes()
+        }
+        let disk = try #require(await m.localVolumeHistories()["/disk"])
+        let represented = disk.raw.count
+            + disk.bucketsMinute.reduce(0) { $0 + $1.count }
+            + disk.bucketsTenMinute.reduce(0) { $0 + $1.count }
+            + disk.bucketsHour.reduce(0) { $0 + $1.count }
+        #expect(represented >= readings)
+    }
+
+    /// A clock that is wrong when the app starts (decision 4539, round 3 I):
+    /// the guarded present starts at the highest `newest` of the stored
+    /// histories, so the first poll of the run is judged like any other and
+    /// does not age every stored history at a wrong time.  Before, three
+    /// polls with a clock ten years ahead emptied the file.
+    @Test func aWrongClockAtLaunchKeepsTheStoredHistory() async throws {
+        for jump in [TimeInterval(10 * 365 * 86_400), TimeInterval(-10 * 365 * 86_400)] {
+            let dir = try tempDir()
+            let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+            let clock = Locked(t0)
+            let before = try await firstRunSaved(to: dir, clock: clock)
+            // the second run launches with the clock wrong
+            clock.value = t0.addingTimeInterval(3600 + jump)
+            let m = await manager(clock: clock, dir: dir)
+            await m.loadStoredLocalVolumeRecords()
+            for _ in 0..<3 {
+                clock.value = clock.value.addingTimeInterval(60)
+                _ = try await m.recordLocalVolumeSizes()
+            }
+            let after = try #require(await m.localVolumeHistories()["/disk"])
+            #expect(after.storedCount >= before, "jump \(jump)")
+            #expect(before > 0, "jump \(jump)")
+        }
+    }
+
+    /// Launched five days after the last save with a right clock (decision
+    /// 4539, round 3 I): nothing ages until readings agree at the new time for
+    /// an hour, and then the history ages.
+    @Test func launchedFiveDaysAfterTheLastSaveAgesTheHistoryAfterAnHour() async throws {
+        let dir = try tempDir()
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = Locked(t0)
+        _ = try await firstRunSaved(to: dir, clock: clock)
+        let launch = t0.addingTimeInterval(3600 + 5 * 86_400)
+        clock.value = launch
+        let m = await manager(clock: clock, dir: dir)
+        await m.loadStoredLocalVolumeRecords()
+        // three polls: the old readings are still there, nothing has aged
+        for _ in 0..<3 {
+            clock.value = clock.value.addingTimeInterval(60)
+            _ = try await m.recordLocalVolumeSizes()
+        }
+        let early = try #require(await m.localVolumeHistories()["/disk"])
+        #expect(early.raw.contains { $0.timestamp < t0.timeIntervalSince1970 + 3600 })
+        // an hour of polls: the history ages
+        while clock.value.timeIntervalSince1970 < launch.timeIntervalSince1970 + 4_000 {
+            clock.value = clock.value.addingTimeInterval(60)
+            _ = try await m.recordLocalVolumeSizes()
+        }
+        let aged = try #require(await m.localVolumeHistories()["/disk"])
+        #expect(!aged.raw.contains { $0.timestamp < t0.timeIntervalSince1970 + 3600 })
+        #expect(aged.storedCount > 0)
+    }
+
     /// A drive that is never reconnected is aged like any other even when the
     /// clock drifts: polls arrive some milliseconds late, so the ageing gaps
     /// are never exactly the hour, and the present for ageing must not depend

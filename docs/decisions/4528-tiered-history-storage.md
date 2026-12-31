@@ -56,9 +56,16 @@ readings that agree at the new time for at least an hour confirm it, so one
 wrong reading — or two readings seconds apart — trims, rolls and removes
 nothing; when the clock comes back before the hour is up, the readings taken
 with the wrong time are removed and the rest is as if they had not been there.
-A backward confirmation takes the new time as the present and removes the
-entries later than it. The reading taken last always reaches the shown value.
-Samples inside the raw window are never rolled. Decision 4539 has the rules.
+Readings held ahead of the present are removed only when the clock goes back; a
+reading later than the end of the claimed hour is time going forward twice (the
+Mac was away), the claim was real, and the last reading taken at the claimed
+time is the present the store ages against. A backward confirmation takes the
+new time as the present and removes the entries later than it. The reading taken
+last always reaches the shown value. Samples inside the raw window are never
+rolled, and after a reading that is an ordinary step the raw tier holds no
+reading later than the present by more than a forward step. The chart draws
+against the time of the last reading, not the store's present. Decision 4539
+has the rules.
 
 **Aged without a sample.** Only `appending` aged a store, so a volume that
 gives no sample kept everything. `Manager.ageHistories(now:)` ages every
@@ -66,7 +73,9 @@ stored history against the present, connected or not, once an hour and at
 load, and drops a volume whose history aged out; an unplugged drive keeps its
 last 30 days. The present is the Manager's own guarded one, confirmed by
 every poll, so the ageing does not depend on the boundary of one poll's step
-nor on one wrong time (decision 4539).
+nor on one wrong time; it starts at the highest `newest` of the stored
+histories when they load, so a clock that is wrong at launch is judged like
+any other poll, and nothing is aged while a claim is held (decision 4539).
 
 **Gaps.** Time the app was not running shows as a gap, not a line drawn
 across it. A sample whose spacing to the previous sample is more than three

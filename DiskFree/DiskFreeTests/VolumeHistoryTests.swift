@@ -638,6 +638,99 @@ struct VolumeHistoryTests {
         #expect(h.storedCount >= count)
     }
 
+    // MARK: short sessions (decision 4539, round 3 G and H)
+
+    /// Sessions shorter than an hour, eight hours apart: every reading of
+    /// every session is counted in the store.  The next session starts later
+    /// than the claim the last one left held — time went forward twice, the
+    /// Mac was away — and the readings held ahead of the present are removed
+    /// only when the clock goes back.  Before, each new session deleted the
+    /// one before it: 450 of 2,700 readings survived.
+    @Test func shortSessionsEightHoursApartKeepEveryReading() {
+        for (interval, minutes) in [(TimeInterval(4), 30), (TimeInterval(30), 30)] {
+            var h = VolumeHistory()
+            var start: TimeInterval = 1_000_000
+            let session = TimeInterval(minutes * 60)
+            let away: TimeInterval = 8 * 3600
+            for _ in 0..<6 {
+                var t = start
+                while t < start + session {
+                    h.appending(s(500, t), pollInterval: interval)
+                    t += interval
+                }
+                start += session + away
+            }
+            let readings = Int(6 * session / interval)
+            #expect(Self.represented(h) >= readings, "interval \(interval)")
+            // the readings of the last session are the ones shown
+            #expect(h.lastReadingTime! >= start - away - interval, "interval \(interval)")
+        }
+    }
+
+    /// Two hundred short sessions stay under the bound of 4,000 entries per
+    /// volume (decision 4528): the raw tier of a held session does not grow
+    /// from session to session, because the store ages against the last
+    /// reading of the one before it.
+    @Test func twoHundredShortSessionsStayUnderTheBound() {
+        var h = VolumeHistory()
+        var start: TimeInterval = 0
+        let session: TimeInterval = 30 * 60
+        let away: TimeInterval = 8 * 3600
+        for _ in 0..<200 {
+            var t = start
+            while t < start + session {
+                h.appending(s(500, t), pollInterval: 4)
+                t += 4
+            }
+            start += session + away
+        }
+        #expect(h.raw.count <= VolumeHistory.rawCap + VolumeHistory.rawTrimSlack)
+        #expect(h.storedCount < 4_000)
+    }
+
+    /// After a restart during a wrong clock the raw tier is trimmed again
+    /// (decision 4539, round 3 H): a file that holds readings a wrong clock
+    /// left past its own present does not keep them for ever, and a day of
+    /// correct polling leaves the tier within its cap.
+    @Test func rawTierIsTrimmedAgainAfterARestartDuringAWrongClock() throws {
+        for jump in [TimeInterval(3 * 3600), TimeInterval(5 * 86_400),
+                     TimeInterval(10 * 365 * 86_400)] {
+            var h = VolumeHistory()
+            let t: TimeInterval = 1_000_000
+            // the app starts with the clock wrong: the first reading is the
+            // present, so the 75 readings of the wrong clock set it and they
+            // are all in the raw tier
+            var wrong = t + jump
+            for _ in 0..<75 {
+                h.appending(s(400, wrong), pollInterval: 4)
+                wrong += 4
+            }
+            // a few correct readings are stored with them, out of time order
+            var r = t
+            for _ in 0..<15 {
+                h.appending(s(500, r), pollInterval: 4)
+                r += 4
+            }
+            var saved = try JSONDecoder().decode(VolumeHistory.self,
+                                                 from: JSONEncoder().encode(h))
+            // a day of correct polling
+            var c = r
+            while c < r + 86_400 {
+                saved.appending(s(500, c), pollInterval: 4)
+                c += 4
+            }
+            let present = saved.newest ?? 0
+            #expect(saved.raw.allSatisfy { $0.timestamp <= present + VolumeHistory.forwardStep(pollInterval: 4) },
+                    "jump \(jump)")
+            #expect(!saved.raw.contains { $0.importantCapacity == 400 * Self.g },
+                    "jump \(jump)")
+            #expect(saved.raw.count <= VolumeHistory.rawCap + VolumeHistory.rawTrimSlack,
+                    "jump \(jump)")
+            // and the readings of the correct day are still represented
+            #expect(Self.represented(saved) >= Int(86_400 / 4) * 99 / 100, "jump \(jump)")
+        }
+    }
+
     // MARK: the stored maximum
 
     /// The maximum and the time of the minimum survive both rolls: the coarse

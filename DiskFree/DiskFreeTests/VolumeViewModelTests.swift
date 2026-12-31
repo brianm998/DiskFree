@@ -397,6 +397,59 @@ struct VolumeViewModelTests {
         }
     }
 
+    /// The chart follows the reading taken last, not the store's present
+    /// (decision 4539, round 3 F).  A two-hour hole leaves the store holding
+    /// the new time for an hour, and its present does not move meanwhile: the
+    /// chart stood still for all of it and jumped to the present after an
+    /// hour.  The last point of the 1-hour chart is less than a minute old at
+    /// every moment after the hole, the hole is a gap in the ranges that span
+    /// it, and a history that has been encoded and decoded draws the same.
+    @Test func chartFollowsTheLastReadingAfterAHole() throws {
+        var h = VolumeHistory()
+        var t: TimeInterval = 1_000_000
+        let before = t
+        while t < before + 3_600 {
+            h.appending(sample(free: 100, used: 500, t: t), pollInterval: 4)
+            t += 4
+        }
+        let hole = t + 7_200            // the Mac asleep for two hours
+        for minute in [1, 30, 55, 65] {
+            let at = hole + TimeInterval(minute * 60)
+            var a = hole
+            while a < at {
+                h.appending(sample(free: 100, used: 500, t: a), pollInterval: 4)
+                a += 4
+            }
+            // the 1-hour chart: its last point is the reading just taken
+            let hourChart = model()
+            hourChart.history = h
+            let last = try #require(hourChart.chartSizes.last)
+            #expect(at - 4 - last.size.timestamp < 60, "minute \(minute)")
+            // and the hole is a gap wherever the range spans it
+            let wideChart = model()
+            wideChart.rangeSeconds = 86_400
+            wideChart.history = h
+            // the hole is a gap wherever the range spans it and enough of the
+            // session after it has been read to complete a display bucket
+            // (the still-open one is not plotted, task 856)
+            if minute >= 30 {
+                #expect(Set(wideChart.chartSizes.map(\.segment)).count >= 2,
+                        "minute \(minute)")
+            }
+        }
+        // the same after encoding and decoding the history
+        let decoded = try JSONDecoder().decode(VolumeHistory.self,
+                                              from: JSONEncoder().encode(h))
+        #expect(decoded.lastReadingTime == h.lastReadingTime)
+        let direct = model()
+        direct.history = h
+        let roundTripped = model()
+        roundTripped.history = decoded
+        #expect(roundTripped.chartSizes.last?.size.timestamp
+                == direct.chartSizes.last?.size.timestamp)
+        #expect(roundTripped.chartSizes == direct.chartSizes)
+    }
+
     @Test func cachedMinMaxMatchFullScan() {
         let samples = [sample(free: 300, used: 700, t: 100),
                        sample(free: 100, used: 900, t: 200),
