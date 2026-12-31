@@ -1,0 +1,103 @@
+# 4539 The history's clock, its file and the poll interval
+
+Task #4802 fixed five faults in the tiered history #4792 added. Four of them
+are rules a later change could easily undo, so they are written down here;
+decision 4528 is updated where a rule it states changed.
+
+## The poll interval is a parameter, not a default
+
+`VolumeHistory.appending(_:pollInterval:)` and `seeded(with:pollInterval:)`
+take no default, and neither does anything they call, so no caller can leave
+the interval out. `Manager` keeps the interval each loop really runs at
+(`setPollIntervals(local:network:)`, pushed by `ViewModel.pushPollIntervals`
+before every poll and every load, so a preference change takes effect at once)
+and passes it; `HistoryRecordKeeper.migrate` summarises the legacy file at the
+interval of its kind.
+
+**The gap flag is decided when the sample is taken.** A sample whose spacing
+to the previous sample is more than three poll intervals, and more than three
+times the spacing before that (decision 4512's rule, the one the raw samples
+and the legend use), carries that answer into whichever bucket it is
+summarised into; the bucket does not measure the spacing itself. Two reasons:
+
+- shortening the poll interval must not mark the samples the old, longer
+  cadence still describes, and a sample summarised an hour after it was taken
+  can only be judged by the cadence it was taken at;
+- the answer is the same for a sample that stays raw and one that is
+  summarised, so the chart and the buckets agree.
+
+The flag travels with the sample in a parallel array (`rawGaps`), in memory
+only: after a relaunch the chart measures the spacing of the raw samples
+itself, and a rolled sample simply starts over.
+
+## The clock
+
+The store's present is `newest`. A reading whose timestamp runs more than
+`forwardStep` (an hour, never less than ten polls) ahead of it is a clock that
+jumped ahead: the reading is kept and shown — the raw tier always takes the
+sample within the raw window, so the value shown is the reading taken last and
+not the one with the highest timestamp — but the present does not move and
+nothing is trimmed or rolled. A reading that confirms it (later than the
+claim, and no further ahead than `forwardStep`) makes the new time the present
+and the history ages as it does at any other poll; a Mac that was off or
+asleep for days does exactly this, and there the time is real.
+
+One poll does not confirm its own claim: the aging and the sample of one poll
+carry the same timestamp, so a poll that saw the wrong time once neither trims
+nor rolls. A step back of some seconds (a time sync) changes nothing.
+
+A reading more than `backwardStep` (four hours, never less than ten polls)
+before the present, confirmed by the next reading, is a clock that was set
+back: the present takes it, the entries later than it are removed, and the
+store goes on. A reading older than the whole retained history is still an old
+sample and is dropped, as before.
+
+**Entries with a timestamp in the future are kept until the store's present
+passes them, then dropped.** They are not plotted (the chart stops at the
+present), and the next reading replaces them, so a wrong clock shows its wrong
+value for one poll at most.
+
+The saved file may already hold a `newest` in the future. Loading it and
+adding a present reading recovers: the readings that follow are the present
+and the entries after them go.
+
+## The file
+
+`HistoryRecordKeeper` writes version 2. **Version 1 is read with its gap marks
+cleared** and everything else kept: version 1 measured the spacing against a
+four-second poll interval whatever the volume was polled at, so every bucket
+of a share polled every 30 seconds was marked and its line fell apart into
+points. A real gap still shows, because the chart sees the missing bucket.
+
+Each volume is decoded on its own and only a volume that cannot be decoded is
+skipped; inside a volume only the entry that cannot be decoded is skipped.
+One bad value no longer takes 2,618 stored entries with it.
+
+Before a file that could not be read in full is replaced, a copy of it is kept
+beside it (`LocalVolumeHistory.damaged.json`, one copy per kind); a file a
+newer version wrote is kept under a name that says so
+(`LocalVolumeHistory.from-newer-version.json`). An existing copy is never
+replaced: the first one is kept. A file that exists but cannot be read at all
+(an I/O or permission error) is not written over in that run.
+
+## Aging without a sample
+
+Only `appending` aged a history, so a volume that gives no sample kept
+everything. `Manager.ageHistories(now:)` ages every stored history against the
+present — connected or not — on a slow schedule (once an hour, and at load),
+and removes a volume whose history aged out to nothing. An unplugged drive
+keeps its last 30 days. The clock guard above applies, so one wrong time does
+not empty the histories of every drive.
+
+Raw samples older than the raw window roll into buckets **by age**, at any
+poll interval, in batches of `rawCap + rawTrimSlack`; the count rule that used
+to be the only trigger kept 44 days of raw samples at an hourly poll.
+
+## The coarse bucket
+
+`rollTier` is one function for both tiers and builds the coarse bucket from
+the **whole** aged bucket, so its maximum and the time of its minimum survive
+the roll. A bucket whose cell is older than the coarse tier's last cell is
+placed in order rather than dropped: a clock that jumped, or samples that aged
+straight past the coarser tier, leave buckets the tier has already moved past,
+and their data is the history.

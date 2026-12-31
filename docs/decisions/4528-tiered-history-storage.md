@@ -34,25 +34,42 @@ start, so bucket points land on the grid), which is what keeps a dip 20 days
 old visible in the 30-day range.
 
 `appending` is O(1) per sample: a sample goes to the raw tier when it is
-within the raw window of the newest timestamp, otherwise it is summarised
+within the raw window of the store's present, otherwise it is summarised
 into the bucket its age puts it in; raw samples that age out roll into
-buckets in batches (the trim slack), and buckets that age past their tier roll
-into the coarser one — each bucket is rolled and trimmed at most once, so the
+buckets in batches (the trim slack) — by age at any poll interval, not only
+when the tier passes its cap, which at an hourly poll kept 44 days of raw
+samples — and buckets that age past their tier roll into the coarser one, the
+coarse bucket built from the *whole* aged bucket so its maximum and the time
+of its minimum survive. Each bucket is rolled and trimmed at most once, so the
 work one poll does does not grow with the history. `workCount` counts bucket
 visits as the test seam for that; a test compares identical poll sequences on
 a 1-hour and a 30-day store and finds them within a small constant.
 
-A clock that moves backwards never corrupts a store: a sample inside an
-existing bucket updates that bucket by timestamp (min/max/last stay ordered
-by timestamp), and a sample older than everything stored is dropped.
+Every caller passes the poll interval the loop really runs at, and no default
+lets one leave it out (decision 4539).
+
+A clock that moves never corrupts a store, and never freezes it either: a
+sample inside an existing bucket updates that bucket by timestamp (min/max/last
+stay ordered by timestamp), and a sample older than everything stored is
+dropped. A timestamp far in the future is held back until later readings
+confirm it, so one wrong reading trims and rolls nothing; a clock set back
+takes the new time as the present and removes the entries later than it. The
+reading taken last always reaches the shown value. Decision 4539 has the rules.
+
+**Aged without a sample.** Only `appending` aged a store, so a volume that
+gives no sample kept everything. `Manager.ageHistories(now:)` ages every
+stored history against the present, connected or not, once an hour and at
+load, and drops a volume whose history aged out; an unplugged drive keeps its
+last 30 days (decision 4539).
 
 **Gaps.** Time the app was not running shows as a gap, not a line drawn
-across it. A bucket whose samples are more than three poll intervals apart
-(decision 4512's rule, inside the bucket) carries a gap flag; the chart also
-breaks where the span between two bucket summaries is wider than 1.5 bucket
-widths — a whole missing bucket. Between raw samples the chart keeps
-decision 4512's rule (`VolumeViewModel.isGap`, the same one the legend's rate
-uses). Extra points are not added for gaps: the line breaks by changing
+across it. A sample whose spacing to the previous sample is more than three
+poll intervals, and more than three times the spacing before it (decision
+4512's rule, measured when the sample is taken), carries a gap flag into the
+bucket it is summarised into; the chart also breaks where the span between two
+bucket summaries is wider than 1.5 bucket widths — a whole missing bucket.
+Between raw samples the chart keeps decision 4512's rule
+(`VolumeViewModel.isGap`, the same one the legend's rate uses). Extra points are not added for gaps: the line breaks by changing
 segment, and every range still gives at most `chartPointCap` (150) points per
 line. The chart redraws only when a bucket completes or a display-bucket
 boundary is crossed (`ChartGuard`), task 856.
@@ -73,8 +90,14 @@ retention is fixed by the tiers above.
 **File format and migration — `Model/HistoryRecordKeeper.swift`, one
 implementation for both kinds.** The new file (`LocalVolumeHistory.json` /
 `NetworkVolumeHistory.json`) holds a versioned envelope
-`{version: 1, records: [key: VolumeHistory]}`, written atomically on the
-existing 5-minute and quit cadence. `LocalVolumeRecordKeeper` and the record
+`{version: 2, records: [key: VolumeHistory]}`, written atomically on the
+existing 5-minute and quit cadence. Version 2 reads version 1 with its gap
+marks cleared (they were measured against a four-second poll interval whatever
+the volume was polled at) and its values kept. Each volume is decoded on its
+own and only a volume that cannot be decoded is skipped, and inside one only
+the entry that cannot be decoded; a file that could not be read in full, or
+one a newer version wrote, is copied aside before it is replaced, and a file
+that cannot be read at all is not written over in that run (decision 4539). `LocalVolumeRecordKeeper` and the record
 half of `NetworkVolumeRecordKeeper` are gone; the known-shares file is
 unchanged. On load: the new file when it parses; otherwise the legacy
 `LocalVolumeRecords.json` / `NetworkVolumeRecords.json` (a dictionary of raw
@@ -95,6 +118,8 @@ disk with the next regular save.
   visible.
 - Legacy files stay on disk after migration (harmless, and the fallback for a
   corrupt new file); they are ignored once the new file parses.
+- A file that cannot be decoded whole is kept beside the new one rather than
+  replaced, so a damaged history can be looked at afterwards.
 - `maxDataAgeMinutes` in a stored preferences file is carried through but has
   no effect; a future version may drop the key.
 - The chart's right edge lags by at most one display bucket (the still-open
