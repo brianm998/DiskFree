@@ -69,6 +69,110 @@ public actor Manager: Sendable {
 
     static let knownShareExpiry: TimeInterval = 24 * 3600
 
+    /// The poll interval each kind's loop really runs at.  A bucket's gap rule
+    /// is measured against it (decision 4512), so a share polled every 30
+    /// seconds is not marked as gapped by a store that assumes 4 seconds; the
+    /// view model sets it whenever the preference changes.
+    private var localPollInterval: TimeInterval = TimeInterval(Preferences().localPollIntervalSeconds)
+    private var networkPollInterval: TimeInterval = TimeInterval(Preferences().networkPollIntervalSeconds)
+
+    func setPollIntervals(local: TimeInterval, network: TimeInterval) {
+        localPollInterval = local
+        networkPollInterval = network
+    }
+
+    /// How often the histories of volumes that gave no sample are aged
+    /// against the present time (an hour is enough: the tiers move on the
+    /// scale of hours and days, and the file is written every five minutes).
+    static let agingInterval: TimeInterval = 3_600
+
+    /// when the histories were last aged; nil ages them on the next poll
+    private var lastAging: TimeInterval?
+
+    /// The present for the whole app, guarded the way a sample's is (decision
+    /// 4539): every poll updates it, one wrong poll time neither moves it nor
+    /// ages anything until readings agree at the new time for an hour, and a
+    /// wrong time that passes is undone.  The ageing runs against it,
+    /// connected or not, so it does not depend on the boundary of one poll's
+    /// step nor on how far each history's own last sample is behind.
+    private var guardedPresent: TimeInterval?
+    /// a poll time far ahead of or behind the guarded present, held until
+    /// readings agree at it for an hour
+    private var presentClaim: TimeInterval?
+    /// the last poll time that agreed with the claim: the present the app
+    /// takes when time turns out to have gone forward twice (decision 4539)
+    private var claimLastReading: TimeInterval?
+
+    /// Moves the app's guarded present with a poll's timestamp, with the same
+    /// rules a store's own clock step runs (decision 4539).
+    ///
+    /// A claim ahead of the present is removed only when the clock goes
+    /// **back**.  A poll later than the end of the claimed hour is time going
+    /// forward twice — the Mac was away and came back at a later time — and
+    /// there the claim was real: the last reading taken at the claimed time is
+    /// the present, and the new reading is judged against it like any other.
+    private func updateGuardedPresent(_ t: TimeInterval) {
+        let interval = max(localPollInterval, networkPollInterval)
+        let forward = VolumeHistory.forwardStep(pollInterval: interval)
+        let backward = VolumeHistory.backwardStep(pollInterval: interval)
+        let tolerance = VolumeHistory.claimTolerance(pollInterval: interval)
+        if let claim = presentClaim {
+            if t >= claim - tolerance,
+               t <= VolumeHistory.confirmUpperBound(claim: claim, pollInterval: interval) {
+                // only a reading that agrees with the claim is one taken at
+                // the claimed time: one far past it may be a wrong clock, and
+                // must not become the present the claim leaves behind
+                claimLastReading = max(claimLastReading ?? t, t)
+                if t >= claim + VolumeHistory.confirmWindow {
+                    // confirmed: readings agreed at the new time for an hour
+                    presentClaim = nil
+                    claimLastReading = nil
+                    guardedPresent = t
+                }
+                return
+            }
+            if t < claim - tolerance || claim < (guardedPresent ?? claim) {
+                // the clock went back, or a claim behind the present as
+                // before: the present stays where it was
+                presentClaim = nil
+                claimLastReading = nil
+            } else {
+                // time went forward twice: the claim was real, and the last
+                // reading taken at the claimed time is the present
+                let adopted = max(claimLastReading ?? claim, claim)
+                presentClaim = nil
+                claimLastReading = nil
+                guardedPresent = max(guardedPresent ?? adopted, adopted)
+            }
+        }
+        guard let present = guardedPresent else {
+            guardedPresent = t
+            return
+        }
+        if t > present + forward || t < present - backward {
+            presentClaim = t
+            claimLastReading = t
+            return
+        }
+        guardedPresent = max(present, t)
+    }
+
+    /// The guarded present starts at the highest `newest` of the stored
+    /// histories, local and network alike (decision 4539): a clock that is
+    /// wrong when the app starts is then judged like any other poll, and the
+    /// first poll of a run does not age every stored history at a wrong time.
+    /// Only with no stored history does the first poll set it.
+    private func seedGuardedPresentFromStoredHistories() {
+        let stored = [localHistories.values.compactMap(\.newest).max(),
+                      networkHistories.values.compactMap(\.newest).max()]
+            .compactMap { $0 }
+            .max()
+        guard let stored else { return }
+        guardedPresent = max(guardedPresent ?? stored, stored)
+        presentClaim = nil
+        claimLastReading = nil
+    }
+
     // test seams: the clock, and where network records are kept
     var clock: @Sendable () -> Date = { Date() }
     var recordDirectory: URL?
@@ -150,12 +254,19 @@ public actor Manager: Sendable {
     func loadStoredLocalVolumeRecords(volumes: [LocalVolume]) async {
         do {
             if let recordKeeper = HistoryRecordKeeper.local(directory: recordDirectory) {
+                // the migration summarises the legacy samples at the interval
+                // local volumes are really polled at
+                await recordKeeper.setPollInterval(localPollInterval)
                 let stored = try await recordKeeper.loadRecords()
+                // and the stores that were loaded age against the present time
+                // at the next poll, like every other history
+                lastAging = nil
                 let initial = Self.migrateNameKeys(stored, volumes: volumes) { a, b in
                     VolumeHistory.merged(a, b)
                 }
 
                 localHistories = initial
+                seedGuardedPresentFromStoredHistories()
                 Log.persistence.info("loaded stored records \(initial.count, privacy: .public)")
             }
         } catch {
@@ -176,9 +287,12 @@ public actor Manager: Sendable {
                 }
             }
             if let recordKeeper = HistoryRecordKeeper.network(directory: recordDirectory) {
+                await recordKeeper.setPollInterval(networkPollInterval)
                 let stored = try await recordKeeper.loadRecords()
+                lastAging = nil
 
                 networkHistories = stored
+                seedGuardedPresentFromStoredHistories()
                 Log.persistence.info("loaded stored records \(stored.count, privacy: .public)")
 
                 return networkHistories.mapValues { $0.raw }
@@ -192,6 +306,44 @@ public actor Manager: Sendable {
     /// The per-key tiered histories, appended to on every poll.
     func localVolumeHistories() -> [String: VolumeHistory] { localHistories }
     func networkVolumeHistories() -> [String: VolumeHistory] { networkHistories }
+
+    /// Ages every stored history against `now`, connected or not, and drops a
+    /// volume whose history aged out to nothing.  Only `appending` ages the
+    /// store it appends to, so a drive that is never reconnected would keep
+    /// everything it ever stored; this runs on the slow schedule and at load,
+    /// and an unplugged drive keeps its last 30 days.
+    ///
+    /// `now` is the app's guarded present (decision 4539): it is confirmed by
+    /// every poll, so one wrong poll time does not empty the histories of
+    /// every drive, and the ageing does not depend on the boundary of one
+    /// poll's step.
+    func ageHistories(now: TimeInterval) {
+        for key in Array(localHistories.keys) {
+            guard var history = localHistories[key] else { continue }
+            history.aging(againstGuardedPresent: now)
+            if history.storedCount == 0 { localHistories[key] = nil } else { localHistories[key] = history }
+        }
+        for key in Array(networkHistories.keys) {
+            guard var history = networkHistories[key] else { continue }
+            history.aging(againstGuardedPresent: now)
+            if history.storedCount == 0 { networkHistories[key] = nil } else { networkHistories[key] = history }
+        }
+    }
+
+    /// Updates the app's guarded present with this poll's timestamp, and ages
+    /// the histories when the slow schedule says so.  A clock that went
+    /// backwards does not run it again until the time passes the last one.
+    private func ageHistoriesIfDue(now: TimeInterval) {
+        updateGuardedPresent(now)
+        // the schedule runs on the guarded present, so a wrong clock ahead
+        // neither parks the schedule in the future nor ages anything, and while
+        // a claim is held nothing is aged at all: the present of the store it
+        // would age them against is not known yet (decision 4539)
+        guard presentClaim == nil, let present = guardedPresent else { return }
+        if let last = lastAging, present - last < Self.agingInterval { return }
+        lastAging = present
+        ageHistories(now: present)
+    }
 
     // keep track of volume sizes
 
@@ -334,6 +486,8 @@ public actor Manager: Sendable {
         }
         let networkVolumes = knownNetworkVolumes.values.map(\.volume).sorted()
         let timestamp = nowDate.timeIntervalSince1970
+        // the histories of the shares that gave no sample age too
+        ageHistoriesIfDue(now: timestamp)
 
         // one probe per mount: a hung mount keeps its thread blocked in the
         // kernel (sizeOf refuses a second probe while one is outstanding),
@@ -360,7 +514,7 @@ public actor Manager: Sendable {
                 networkMisses[volume.localMount] = nil
                 Log.network.debug("got size \(String(describing: size), privacy: .public) for \(volume.localMount, privacy: .public)")
                 var history = networkHistories[volume.localMount] ?? VolumeHistory()
-                history.appending(size)
+                history.appending(size, pollInterval: networkPollInterval)
                 networkHistories[volume.localMount] = history
             } else {
                 // no sample this poll: count it, so the share can be shown as
@@ -384,6 +538,8 @@ public actor Manager: Sendable {
         // instead of having them be very slightly different
         let now = clock()
         let timestamp = now.timeIntervalSince1970
+        // the histories of the volumes that gave no sample age too
+        ageHistoriesIfDue(now: timestamp)
 
         // all volumes are probed in parallel, off this actor; a stalled one
         // times out and simply gets no sample this poll
@@ -405,7 +561,7 @@ public actor Manager: Sendable {
         for (volume, size) in results {
             if let size {
                 var history = localHistories[volume.key] ?? VolumeHistory()
-                history.appending(size)
+                history.appending(size, pollInterval: localPollInterval)
                 localHistories[volume.key] = history
             }
         }

@@ -253,14 +253,17 @@ class VolumeViewModel: Identifiable,
 
     private func recomputeCaches() {
         let width = max(rangeSeconds / Double(max(Self.chartPointCap, 1)), 1)
-        let newest = history.newest ?? 0
+        // "now" for the chart is the time of the last reading, not the store's
+        // present: a clock that jumped ahead holds the present still for an
+        // hour, and the chart stood still for all of it (decision 4539)
+        let now = history.lastReadingTime ?? 0
         let guardKey = ChartGuard(range: rangeSeconds, poll: pollIntervalSeconds,
                                   completed: history.completedBuckets,
                                   gaps: history.gapCount,
-                                  displayBucket: (newest / width).rounded(.down))
+                                  displayBucket: (now / width).rounded(.down))
         guard guardKey != chartGuard else { return }
         chartGuard = guardKey
-        let entries = history.chartEntries(range: rangeSeconds, now: newest,
+        let entries = history.chartEntries(range: rangeSeconds, now: now,
                                            pollInterval: pollIntervalSeconds)
         let points = Self.chartPoints(entries, range: rangeSeconds,
                                       pollInterval: pollIntervalSeconds,

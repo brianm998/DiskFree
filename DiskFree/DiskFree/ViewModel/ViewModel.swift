@@ -269,11 +269,24 @@ public final class ViewModel {
     var currentLocalPollInterval: Int {
         localPollIntervalOverride ?? Self.effectiveLocalInterval(preferences.localPollIntervalSeconds)
     }
+    var currentNetworkPollInterval: Int {
+        networkPollIntervalOverride ?? Self.effectiveNetworkInterval(preferences.networkPollIntervalSeconds)
+    }
+
+    /// The poll intervals the Manager's histories are measured against, pushed
+    /// before every poll and every load: a bucket's gap rule is measured
+    /// against the interval the loop really runs at (decision 4528), so a
+    /// preference change takes effect at once.
+    func pushPollIntervals() async {
+        await manager.setPollIntervals(local: TimeInterval(currentLocalPollInterval),
+                                       network: TimeInterval(currentNetworkPollInterval))
+    }
 
     func listNetworkVolumes() {
         if networkVolumeTask != nil { return }
         let manager = self.manager
         self.networkVolumeTask = Task.detached { [weak self] in
+            await self?.pushPollIntervals()
             _ = await manager.loadStoredNetworkVolumeRecords()
 
             var isFirst = true
@@ -304,6 +317,7 @@ public final class ViewModel {
     /// One network poll.  Returns the poll interval, or nil if cancelled.
     func networkPollOnce() async -> Int? {
         await preferencesLoaded?.value
+        await pushPollIntervals()
         do {
             let (newNetworkVolumes, sizeRecords) =
               try await manager.recordNetworkVolumeSizes()
@@ -331,7 +345,7 @@ public final class ViewModel {
         } catch {
             Log.volumes.error("\(error, privacy: .public)")
         }
-        return networkPollIntervalOverride ?? Self.effectiveNetworkInterval(preferences.networkPollIntervalSeconds)
+        return currentNetworkPollInterval
     }
 
     func listLocalVolumes() {
@@ -351,6 +365,7 @@ public final class ViewModel {
 
     func discoverLocalVolumes(listing: (() async throws -> [LocalVolume])? = nil) async throws -> [LocalVolume] {
         await preferencesLoaded?.value
+        await pushPollIntervals()
         let volumes: [LocalVolume]
         if let listing { volumes = try await listing() } else { volumes = try await manager.listLocalVolumes() }
         await manager.loadStoredLocalVolumeRecords(volumes: volumes)
@@ -750,6 +765,7 @@ public final class ViewModel {
 
     /// One local poll.  Returns the poll interval, or nil if cancelled.
     private func localPollOnce() async -> Int? {
+        await pushPollIntervals()
         do {
             let records = try await self.manager.recordLocalVolumeSizes()
             let histories = await self.manager.localVolumeHistories()
