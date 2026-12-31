@@ -33,33 +33,49 @@ itself, and a rolled sample simply starts over.
 ## The clock
 
 The store's present is `newest`. A reading whose timestamp runs more than
-`forwardStep` (an hour, never less than ten polls) ahead of it is a clock that
-jumped ahead: the reading is kept and shown — the raw tier always takes the
-sample within the raw window, so the value shown is the reading taken last and
-not the one with the highest timestamp — but the present does not move and
-nothing is trimmed or rolled. A reading that confirms it (later than the
-claim, and no further ahead than `forwardStep`) makes the new time the present
-and the history ages as it does at any other poll; a Mac that was off or
-asleep for days does exactly this, and there the time is real.
+`forwardStep` (an hour, never less than ten polls) ahead of it, or more than
+`backwardStep` (four hours, never less than ten polls) behind it, is a clock
+that jumped: the readings taken with it are kept and shown — a live reading
+always reaches the end of the raw tier whatever its timestamp, so the value
+shown is the reading taken last and not the one with the highest timestamp —
+but the present does not move and nothing is trimmed, rolled or removed.
 
-One poll does not confirm its own claim: the aging and the sample of one poll
-carry the same timestamp, so a poll that saw the wrong time once neither trims
-nor rolls. A step back of some seconds (a time sync) changes nothing.
+**Confirmation takes an hour of agreement, in either direction.** A claim is
+confirmed by a reading at the claimed time at least `confirmWindow` (an hour)
+past it and no further than one poll past that: readings that agree at the
+new time for at least an hour make the new time the present and the history
+ages as it does at any other poll. One wrong reading, or two readings seconds
+apart, confirms nothing — two readings confirming a new time emptied every
+bucket of a clock ten years ahead for five minutes, and removed the last day
+of a clock one day behind. A Mac that was off or asleep for days makes the
+same step forward and there the time is real: its history ages an hour after
+it wakes, not before. A backward confirmation takes the new time as the
+present and removes the entries later than it.
 
-A reading more than `backwardStep` (four hours, never less than ten polls)
-before the present, confirmed by the next reading, is a clock that was set
-back: the present takes it, the entries later than it are removed, and the
-store goes on. A reading older than the whole retained history is still an old
-sample and is dropped, as before.
+**When the clock comes back before the hour is up, the readings taken with
+the wrong time are removed** (a reading outside the claimed time and its poll
+tolerance is the clock being back) and the rest of the history is as if they
+had not been there. The readings taken with a wrong time are the ones held in
+the raw tier while the claim stands, so removing them cannot touch a bucket:
+a sample later than the present never enters a bucket, and one that far
+behind is held like the rest until the claim resolves.
 
-**Entries with a timestamp in the future are kept until the store's present
-passes them, then dropped.** They are not plotted (the chart stops at the
-present), and the next reading replaces them, so a wrong clock shows its wrong
-value for one poll at most.
+A step back of some seconds (a time sync) changes nothing.
 
 The saved file may already hold a `newest` in the future. Loading it and
-adding a present reading recovers: the readings that follow are the present
-and the entries after them go.
+adding present readings recovers: the readings are shown at once, and an hour
+of them takes the present down to the real time; the history from before the
+file's wrong `newest` is kept.
+
+## The raw tier
+
+Samples inside the raw window are never rolled: only the age puts them out.
+The count rule that used to roll the whole tier once it passed its cap rolled
+the samples inside the window too — the ones still being shown — and with a
+future sample in the tier it rolled nearly all of it at once, the future
+sample opening a bucket cell in the future that then dropped every sample
+after it. A missing bucket cell between stored ones is opened in order rather
+than dropped.
 
 ## The file
 
@@ -78,7 +94,11 @@ beside it (`LocalVolumeHistory.damaged.json`, one copy per kind); a file a
 newer version wrote is kept under a name that says so
 (`LocalVolumeHistory.from-newer-version.json`). An existing copy is never
 replaced: the first one is kept. A file that exists but cannot be read at all
-(an I/O or permission error) is not written over in that run.
+(an I/O or permission error) is not written over in that run — and the run
+outlives any one keeper object: the manager's keeper loads the file and the
+view model's saves it, so the file is recorded as unreadable for the whole
+process and a save through another keeper skips it too. A new launch reads the
+file again.
 
 ## Aging without a sample
 
@@ -86,8 +106,19 @@ Only `appending` aged a history, so a volume that gives no sample kept
 everything. `Manager.ageHistories(now:)` ages every stored history against the
 present — connected or not — on a slow schedule (once an hour, and at load),
 and removes a volume whose history aged out to nothing. An unplugged drive
-keeps its last 30 days. The clock guard above applies, so one wrong time does
-not empty the histories of every drive.
+keeps its last 30 days.
+
+The present for ageing is the Manager's own, **one for the whole app**, updated
+by every poll and guarded the way a sample's is: one wrong poll time neither
+moves it nor ages anything until readings agree at the new time for an hour,
+and a wrong time that passes is undone, so one wrong time does not empty the
+histories of every drive. The ageing runs against that present
+(`VolumeHistory.aging(againstGuardedPresent:)`), so it does not depend on the
+boundary of one poll's step — with a drifting clock the ageing gaps are never
+exactly the hour, and a per-store guard held every ageing back as a claim —
+nor on how far each history's own last sample is behind. The ageing schedule
+runs on the guarded present too, so a wrong clock ahead neither parks it in
+the future nor ages anything.
 
 Raw samples older than the raw window roll into buckets **by age**, at any
 poll interval, in batches of `rawCap + rawTrimSlack`; the count rule that used

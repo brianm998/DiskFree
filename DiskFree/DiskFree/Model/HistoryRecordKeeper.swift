@@ -23,9 +23,32 @@ import Foundation
  inside a volume only the entry that cannot be decoded.  Before a file that
  could not be read in full — or one a newer version wrote — is replaced, a
  copy of it is kept beside it, so a damaged file can be looked at afterwards.
- A file that exists but cannot be read at all is not written over in that run.
+ A file that exists but cannot be read at all is not written over in that
+ run, also not by another keeper object for the same file: the manager's
+ keeper loads it and the view model's saves it, and both know the run.
 
  */
+
+/// The history files that could not be read in this process run: a file that
+/// exists but cannot be read (an I/O or permission error) is not written over
+/// in that run — and the run outlives any one keeper object, so the manager's
+/// keeper (which loads) and the view model's keeper (which saves) agree on
+/// it.  A new launch starts clean and reads the file again.
+final class UnreadableHistoryFiles: @unchecked Sendable {
+    static let shared = UnreadableHistoryFiles()
+    private let lock = NSLock()
+    private var paths: Set<String> = []
+
+    func mark(_ path: String) {
+        lock.lock(); defer { lock.unlock() }
+        paths.insert(path)
+    }
+
+    func contains(_ path: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return paths.contains(path)
+    }
+}
 
 public actor HistoryRecordKeeper {
 
@@ -150,9 +173,12 @@ public actor HistoryRecordKeeper {
                 Log.persistence.error("cannot read \(self.recordsFilename, privacy: .public), falling back to the legacy file: \(error, privacy: .public)")
             } catch {
                 // the file is there but cannot be read at all: an I/O or
-                // permission error.  Nothing is written over it in this run.
+                // permission error.  Nothing is written over it in this run —
+                // and the run outlives this keeper object: the view model
+                // saves through a keeper of its own, so the file is recorded
+                // as unreadable for the whole run.
                 Log.persistence.error("cannot read \(self.recordsFilename, privacy: .public): \(error, privacy: .public)")
-                unreadableOnDisk = true
+                UnreadableHistoryFiles.shared.mark(recordsFilename)
             }
         }
         // no new file (or it could not be read): migrate the legacy records
@@ -163,6 +189,13 @@ public actor HistoryRecordKeeper {
     }
 
     func save(records: [String: VolumeHistory]) async throws {
+        guard !UnreadableHistoryFiles.shared.contains(recordsFilename) else {
+            // the file could not be read at load: this run does not write over
+            // it, also when another keeper object (the view model's) makes the
+            // save and the file reads fine again by now
+            Log.persistence.error("not writing \(self.recordsFilename, privacy: .public): the file there could not be read this run")
+            return
+        }
         guard keepExistingFileAside() else {
             // the file exists but cannot be read: this run does not write over it
             Log.persistence.error("not writing \(self.recordsFilename, privacy: .public): the file there cannot be read")
@@ -219,10 +252,6 @@ public actor HistoryRecordKeeper {
 
     // MARK: keeping a file that must not be lost
 
-    /// The file on disk exists but cannot be read at all: this run does not
-    /// write over it.
-    private var unreadableOnDisk = false
-
     /// Looks at the file that is already there and keeps a copy of it beside
     /// the new one before this run replaces it: a file that could not be read
     /// in full, or one a newer version wrote.  Returns false when the file
@@ -234,8 +263,9 @@ public actor HistoryRecordKeeper {
         do {
             data = try Data(contentsOf: URL(fileURLWithPath: recordsFilename))
         } catch {
-            // the file is there but cannot be read at all: this run leaves it be
-            unreadableOnDisk = true
+            // the file is there but cannot be read at all: this run leaves it
+            // be, and every other keeper of the file in this run too
+            UnreadableHistoryFiles.shared.mark(recordsFilename)
             return false
         }
         if let envelope = try? JSONDecoder().decode(Envelope.self, from: data) {

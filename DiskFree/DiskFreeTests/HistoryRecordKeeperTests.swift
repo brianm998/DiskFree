@@ -263,6 +263,37 @@ struct HistoryRecordKeeperTests {
         #expect(try Data(contentsOf: url) == original) // the file is untouched
     }
 
+    /// A file that could not be read at load is not written over in that run,
+    /// also when the save is made by a different keeper object for the same
+    /// file — the manager's keeper loads it and the view model's saves it —
+    /// and the file reads fine again by the time of the save.
+    @Test func unreadableFileIsNotReplacedEvenByAnotherKeeper() async throws {
+        let dir = try tempDir()
+        let loader = try #require(HistoryRecordKeeper.local(directory: dir))
+        let saver = try #require(HistoryRecordKeeper.local(directory: dir))
+        let url = URL(fileURLWithPath: loader.recordsFilename)
+        // a file with some content in it
+        var samples: [SizeInfo] = []
+        for k in 0..<900 { samples.append(sample(Double(k) * 4)) }
+        try await loader.save(records: ["UUID-AAAA":
+            VolumeHistory.seeded(with: samples, pollInterval: 4)])
+        let original = try Data(contentsOf: url)
+        #expect(original.count > 10_000)
+
+        // the file cannot be read at load: permission denied
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path) }
+        let loaded = try await loader.loadRecords()
+        #expect(loaded.isEmpty)
+
+        // the file reads fine again at the first save — but the run does not
+        // write over it, also through the saver's different keeper object
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try await saver.save(records: ["UUID-BBBB": VolumeHistory()])
+        #expect(await saver.saveCount == 0)
+        #expect(try Data(contentsOf: url) == original)
+    }
+
     /// The JSON value of an encodable history, as it is stored in the file.
     func jsonValue<T: Encodable>(_ value: T) throws -> Any {
         try JSONSerialization.jsonObject(with: JSONEncoder().encode(value))

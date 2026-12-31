@@ -89,6 +89,48 @@ public actor Manager: Sendable {
     /// when the histories were last aged; nil ages them on the next poll
     private var lastAging: TimeInterval?
 
+    /// The present for the whole app, guarded the way a sample's is (decision
+    /// 4539): every poll updates it, one wrong poll time neither moves it nor
+    /// ages anything until readings agree at the new time for an hour, and a
+    /// wrong time that passes is undone.  The ageing runs against it,
+    /// connected or not, so it does not depend on the boundary of one poll's
+    /// step nor on how far each history's own last sample is behind.
+    private var guardedPresent: TimeInterval?
+    /// a poll time far ahead of or behind the guarded present, held until
+    /// readings agree at it for an hour
+    private var presentClaim: TimeInterval?
+
+    /// Moves the app's guarded present with a poll's timestamp, with the same
+    /// rules a store's own clock step runs (decision 4539).
+    private func updateGuardedPresent(_ t: TimeInterval) {
+        let interval = max(localPollInterval, networkPollInterval)
+        let forward = VolumeHistory.forwardStep(pollInterval: interval)
+        let backward = VolumeHistory.backwardStep(pollInterval: interval)
+        let tolerance = VolumeHistory.claimTolerance(pollInterval: interval)
+        if let claim = presentClaim {
+            if t >= claim - tolerance,
+               t <= VolumeHistory.confirmUpperBound(claim: claim, pollInterval: interval) {
+                if t >= claim + VolumeHistory.confirmWindow {
+                    // confirmed: readings agreed at the new time for an hour
+                    presentClaim = nil
+                    guardedPresent = t
+                }
+                return
+            }
+            // the wrong time passed: the present stays where it was
+            presentClaim = nil
+        }
+        guard let present = guardedPresent else {
+            guardedPresent = t
+            return
+        }
+        if t > present + forward || t < present - backward {
+            presentClaim = t
+            return
+        }
+        guardedPresent = max(present, t)
+    }
+
     // test seams: the clock, and where network records are kept
     var clock: @Sendable () -> Date = { Date() }
     var recordDirectory: URL?
@@ -227,28 +269,34 @@ public actor Manager: Sendable {
     /// everything it ever stored; this runs on the slow schedule and at load,
     /// and an unplugged drive keeps its last 30 days.
     ///
-    /// The clock is guarded the way a sample is (decision 4528): one wrong
-    /// time is held back until later readings confirm it, so one wrong time
-    /// does not empty the histories of every drive.
+    /// `now` is the app's guarded present (decision 4539): it is confirmed by
+    /// every poll, so one wrong poll time does not empty the histories of
+    /// every drive, and the ageing does not depend on the boundary of one
+    /// poll's step.
     func ageHistories(now: TimeInterval) {
         for key in Array(localHistories.keys) {
             guard var history = localHistories[key] else { continue }
-            history.aging(now, pollInterval: localPollInterval)
+            history.aging(againstGuardedPresent: now)
             if history.storedCount == 0 { localHistories[key] = nil } else { localHistories[key] = history }
         }
         for key in Array(networkHistories.keys) {
             guard var history = networkHistories[key] else { continue }
-            history.aging(now, pollInterval: networkPollInterval)
+            history.aging(againstGuardedPresent: now)
             if history.storedCount == 0 { networkHistories[key] = nil } else { networkHistories[key] = history }
         }
     }
 
-    /// Ages the histories when the slow schedule says so.  A clock that went
+    /// Updates the app's guarded present with this poll's timestamp, and ages
+    /// the histories when the slow schedule says so.  A clock that went
     /// backwards does not run it again until the time passes the last one.
     private func ageHistoriesIfDue(now: TimeInterval) {
-        if let last = lastAging, now - last < Self.agingInterval { return }
-        lastAging = now
-        ageHistories(now: now)
+        updateGuardedPresent(now)
+        // the schedule runs on the guarded present, so a wrong clock ahead
+        // neither parks the schedule in the future nor ages anything
+        guard let present = guardedPresent else { return }
+        if let last = lastAging, present - last < Self.agingInterval { return }
+        lastAging = present
+        ageHistories(now: present)
     }
 
     // keep track of volume sizes

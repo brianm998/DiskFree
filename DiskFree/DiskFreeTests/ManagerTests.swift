@@ -715,4 +715,86 @@ struct TieredHistoryManagerTests {
         #expect(vm.localVolumes.first?.lastSize?.importantCapacity == 100 * Self.g)
         #expect(said.value.contains { $0.contains("Low Disk Space Warning") })
     }
+
+    /// A clock that is wrong for seventy-five readings and then right again:
+    /// the shown value is right at the first correct reading, and at least
+    /// 99 % of the readings of the two days after the fault are in the stored
+    /// counts.  Polls arrive some milliseconds late and the simulated times
+    /// carry fractions, as real polls do (decision 4539).
+    @Test func aWrongClockForSeventyFiveReadingsKeepsTwoDaysAfterIt() async throws {
+        let dir = try tempDir()
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = Locked(t0)
+        let m = await manager(clock: clock, dir: dir)
+        await m.setPollIntervals(local: 30, network: 30)
+
+        var real = t0
+        // two days of normal polling at 30 s
+        for _ in 0..<5_760 {
+            real = real.addingTimeInterval(30.003)
+            clock.value = real
+            _ = try await m.recordLocalVolumeSizes()
+        }
+        // the clock jumps ten years ahead for seventy-five readings
+        var wrong = real.addingTimeInterval(10 * 365 * 86_400)
+        for _ in 0..<75 {
+            clock.value = wrong
+            _ = try await m.recordLocalVolumeSizes()
+            real = real.addingTimeInterval(30.003)
+            wrong = wrong.addingTimeInterval(30.003)
+        }
+        // the clock is right again: two days of normal polling follow
+        for _ in 0..<5_760 {
+            real = real.addingTimeInterval(30.003)
+            clock.value = real
+            _ = try await m.recordLocalVolumeSizes()
+        }
+
+        let disk = try #require(await m.localVolumeHistories()["/disk"])
+        // the last correct reading is the shown value
+        #expect(disk.raw.last?.timestamp == real.timeIntervalSince1970)
+        let represented = disk.raw.count
+            + disk.bucketsMinute.reduce(0) { $0 + $1.count }
+            + disk.bucketsTenMinute.reduce(0) { $0 + $1.count }
+            + disk.bucketsHour.reduce(0) { $0 + $1.count }
+        let readings = 5_760 * 2   // the two days before the fault and the two after
+        #expect(represented >= Int(0.99 * Double(readings)))
+        // nothing is stored past the present
+        #expect(disk.raw.allSatisfy { $0.timestamp <= (disk.newest ?? 0) })
+        #expect(disk.bucketsMinute.allSatisfy { $0.start < (disk.newest ?? 0) })
+    }
+
+    /// A drive that is never reconnected is aged like any other even when the
+    /// clock drifts: polls arrive some milliseconds late, so the ageing gaps
+    /// are never exactly the hour, and the present for ageing must not depend
+    /// on that boundary.  One not seen for 31 days is gone, one not seen for
+    /// 5 days keeps its last 30 days.
+    @Test func aDriftingClockStillForgetsADriveNotSeenForThirtyOneDays() async throws {
+        func run(days: TimeInterval) async throws -> Int {
+            let dir = try tempDir()
+            let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+            let clock = Locked(t0)
+            let m = await manager(clock: clock, dir: dir)
+            await m.setPollIntervals(local: 60, network: 30)
+            var now = t0
+            for _ in 0..<60 {                     // an hour of samples at 60 s
+                now = now.addingTimeInterval(60.003)
+                clock.value = now
+                _ = try await m.recordLocalVolumeSizes()
+            }
+            #expect(await m.localVolumeHistories().count == 1)
+            // the drive is unplugged: no sample at all, and the poll loop
+            // still runs, its polls arriving a few milliseconds late
+            await m.set(volumes: [])
+            let end = t0.addingTimeInterval(days)
+            while now < end {
+                now = now.addingTimeInterval(60.003)
+                clock.value = now
+                _ = try await m.recordLocalVolumeSizes()
+            }
+            return await m.localVolumeHistories().count
+        }
+        #expect(try await run(days: 32 * 86_400) == 0)
+        #expect(try await run(days: 5 * 86_400) == 1)
+    }
 }

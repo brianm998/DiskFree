@@ -51,16 +51,22 @@ lets one leave it out (decision 4539).
 A clock that moves never corrupts a store, and never freezes it either: a
 sample inside an existing bucket updates that bucket by timestamp (min/max/last
 stay ordered by timestamp), and a sample older than everything stored is
-dropped. A timestamp far in the future is held back until later readings
-confirm it, so one wrong reading trims and rolls nothing; a clock set back
-takes the new time as the present and removes the entries later than it. The
-reading taken last always reaches the shown value. Decision 4539 has the rules.
+dropped. A timestamp far ahead of or far behind the present is held until
+readings that agree at the new time for at least an hour confirm it, so one
+wrong reading — or two readings seconds apart — trims, rolls and removes
+nothing; when the clock comes back before the hour is up, the readings taken
+with the wrong time are removed and the rest is as if they had not been there.
+A backward confirmation takes the new time as the present and removes the
+entries later than it. The reading taken last always reaches the shown value.
+Samples inside the raw window are never rolled. Decision 4539 has the rules.
 
 **Aged without a sample.** Only `appending` aged a store, so a volume that
 gives no sample kept everything. `Manager.ageHistories(now:)` ages every
 stored history against the present, connected or not, once an hour and at
 load, and drops a volume whose history aged out; an unplugged drive keeps its
-last 30 days (decision 4539).
+last 30 days. The present is the Manager's own guarded one, confirmed by
+every poll, so the ageing does not depend on the boundary of one poll's step
+nor on one wrong time (decision 4539).
 
 **Gaps.** Time the app was not running shows as a gap, not a line drawn
 across it. A sample whose spacing to the previous sample is more than three
