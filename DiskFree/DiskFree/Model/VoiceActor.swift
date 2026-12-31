@@ -85,7 +85,15 @@ final class Speaker: NSObject, NSSpeechSynthesizerDelegate {
         return s
     }
 
+    /// Test seam: how many messages were left unspoken because this process hosts tests.
+    private(set) var silencedCount = 0
+
     func speak(_ message: String, voiceName: String) async {
+        // The tests' made-up volumes run out of space all the time: never say that aloud.
+        if TestHost.isActive {
+            silencedCount += 1
+            return
+        }
         let synth = synthesizer(for: voiceName)
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
             self.continuation = c
