@@ -127,7 +127,6 @@ public actor HistoryRecordKeeper {
                     // a newer version wrote this file: it is not this version's
                     // to read, and not this version's to overwrite without a
                     // copy (save keeps one aside)
-                    newerVersionOnDisk = envelope.version
                     Log.persistence.error("\(self.recordsFilename, privacy: .public) was written by version \(envelope.version, privacy: .public), falling back to the legacy file")
                 } else if envelope.version < Self.formatVersion {
                     var records = envelope.records
@@ -183,7 +182,6 @@ public actor HistoryRecordKeeper {
     }
 
     enum HistoryRecordError: Error {
-        case unsupportedVersion(Int)
         case unreadable
     }
 
@@ -209,8 +207,7 @@ public actor HistoryRecordKeeper {
         }
         var records: [String: VolumeHistory] = [:]
         for (key, value) in raw {
-            guard let fragment = try? JSONSerialization.data(withJSONObject: value),
-                  let history = try? VolumeHistory.decodeSkippingDamagedEntries(from: fragment)
+            guard let history = try? VolumeHistory.decodeSkippingDamagedEntries(from: value)
             else {
                 Log.persistence.error("cannot read the stored history of \(key, privacy: .public), skipping it")
                 continue
@@ -222,9 +219,6 @@ public actor HistoryRecordKeeper {
 
     // MARK: keeping a file that must not be lost
 
-    /// A file a newer version wrote, seen on load: it is kept aside before it
-    /// is replaced.
-    private var newerVersionOnDisk: Int?
     /// The file on disk exists but cannot be read at all: this run does not
     /// write over it.
     private var unreadableOnDisk = false
@@ -246,21 +240,19 @@ public actor HistoryRecordKeeper {
         }
         if let envelope = try? JSONDecoder().decode(Envelope.self, from: data) {
             if envelope.version > Self.formatVersion {
-                copyAside(data, name: newerVersionFilename, why: "written by a newer version")
+                copyAside(data, to: newerVersionFilename, why: "written by a newer version")
             }
             // a file that decodes whole is not damaged: nothing to keep
             return true
         }
-        copyAside(data, name: damagedFilename, why: "damaged")
+        copyAside(data, to: damagedFilename, why: "damaged")
         return true
     }
 
-    /// Keeps `data` under `name` beside the history file, unless a copy is
+    /// Keeps `data` at `path` beside the history file, unless a copy is
     /// already there: the first copy is the one kept.
-    private func copyAside(_ data: Data, name: String, why: String) {
-        let target = URL(fileURLWithPath: recordsFilename)
-            .deletingLastPathComponent()
-            .appendingPathComponent(name)
+    private func copyAside(_ data: Data, to path: String, why: String) {
+        let target = URL(fileURLWithPath: path)
         guard !FileManager.default.fileExists(atPath: target.path) else { return }
         do {
             try data.write(to: target)
@@ -281,13 +273,18 @@ public actor HistoryRecordKeeper {
         Self.newerVersionName(for: recordsFilename)
     }
 
-    private static func damagedName(for path: String) -> String {
+    /// the name a copy is kept under, beside the file it is a copy of
+    private static func copyName(for path: String, suffix: String) -> String {
         let url = URL(fileURLWithPath: path)
-        return url.deletingPathExtension().lastPathComponent + ".damaged" + ".json"
+        let base = url.deletingPathExtension().lastPathComponent + suffix + ".json"
+        return url.deletingLastPathComponent().appendingPathComponent(base).path
+    }
+
+    private static func damagedName(for path: String) -> String {
+        copyName(for: path, suffix: ".damaged")
     }
 
     private static func newerVersionName(for path: String) -> String {
-        let url = URL(fileURLWithPath: path)
-        return url.deletingPathExtension().lastPathComponent + ".from-newer-version" + ".json"
+        copyName(for: path, suffix: ".from-newer-version")
     }
 }

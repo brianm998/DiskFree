@@ -85,9 +85,12 @@ struct VolumeHistoryTests {
         // a sample aged past 24 hours goes straight to the 10-minute tier
         h.appending(s(450, 100_000 - 25 * 3_600), pollInterval: 4)
         #expect(h.bucketsTenMinute.count == 1)
-        // moving the newest past 24 hours rolls the 1-minute buckets into it
+        // moving the newest past 24 hours rolls the 1-minute buckets into it.
+        // The step is 23 hours, so the store holds it back until the next
+        // reading confirms the new time (decision 4528): that reading is here.
         let cellStart = h.bucketsMinute[0].start
         h.appending(s(500, cellStart + VolumeHistory.minuteEnd + 3_600), pollInterval: 4)
+        h.appending(s(500, cellStart + VolumeHistory.minuteEnd + 3_604), pollInterval: 4)
         // the 1-minute buckets are gone, rolled into the 10-minute tier.  The
         // tier itself is no longer empty: the raw sample from 23 hours ago has
         // aged out of the raw window by now, so it summarises into the
@@ -241,6 +244,238 @@ struct VolumeHistoryTests {
                                                  pollInterval: 60, cap: VolumeViewModel.chartPointCap)
         // the week off is a gap, not a line drawn across it
         #expect(Set(points.map(\.segment)).count >= 2)
+    }
+
+    // MARK: the poll interval the loop really runs at
+
+    /// Every bucket is measured against the poll interval the loop really runs
+    /// at.  A share polled every 30 seconds used to be measured against the
+    /// four-second default, so every 1-minute bucket was marked and the long
+    /// charts fell apart into points that are not drawn.
+    @Test func samplesAtTheRealIntervalMarkNoBucket() {
+        for (interval, span) in [(TimeInterval(30), TimeInterval(3 * 3600)),
+                             (TimeInterval(60), TimeInterval(3 * 3600))] {
+            var h = VolumeHistory()
+            var t: TimeInterval = 0
+            while t < span {
+                h.appending(s(500, t), pollInterval: interval)
+                t += interval
+            }
+            #expect(h.bucketsMinute.allSatisfy { !$0.hasGap }, "interval \(interval)")
+            #expect(h.bucketsTenMinute.allSatisfy { !$0.hasGap }, "interval \(interval)")
+            #expect(h.gapCount == 0, "interval \(interval)")
+        }
+    }
+
+    /// Shortening the poll interval does not mark the samples the old, longer
+    /// spacing still describes (decision 4512's rule for raw samples), and a
+    /// real gap at the new interval still marks.
+    @Test func shorteningTheIntervalDoesNotMarkTheOldSpacing() {
+        // a share polled every 30 s, aged into the 10-minute tier
+        var h = VolumeHistory()
+        var t: TimeInterval = 100_000
+        let end = t + 3600
+        while t < end {
+            h.appending(s(500, t), pollInterval: 30)
+            t += 30
+        }
+        let marked = h.bucketsTenMinute.filter { $0.hasGap }.count
+        // the interval is now 5 s: the next sample is 30 s after the last one
+        // of its bucket, the spacing the old cadence left
+        h.appending(s(500, t), pollInterval: 5)
+        #expect(h.bucketsTenMinute.filter { $0.hasGap }.count == marked)
+        // a real gap at the new interval still marks: a store of 5 s samples
+        // with a ten-minute hole, summarised at 5 s
+        var gapped = VolumeHistory()
+        var u: TimeInterval = 0
+        // the hole is more than the raw window before the end, so the sample
+        // after it is summarised into a bucket rather than kept full resolution
+        let hole: TimeInterval = 1_800
+        while u < 7_200 {
+            if !(u >= hole && u < hole + 600) {
+                gapped.appending(s(500, u), pollInterval: 5)
+            }
+            u += 5
+        }
+        #expect(gapped.bucketsMinute.contains { $0.hasGap })
+        #expect(gapped.bucketsMinute.first { $0.hasGap }?.start == hole + 600)
+    }
+
+    // MARK: a clock that jumps
+
+    /// A clock that jumps ahead keeps the reading it took — the value shown is
+    /// the reading taken last, not the one with the highest timestamp — trims
+    /// nothing on its own, and keeps the history from before the jump when the
+    /// right time comes back.  A jump of 2 hours, 5 days and 10 years behaves
+    /// the same.
+    @Test func jumpAheadKeepsTheReadingAndTheHistory() {
+        for jump in [TimeInterval(2 * 3600), TimeInterval(5 * 86_400), TimeInterval(10 * 365 * 86_400)] {
+            var h = VolumeHistory()
+            var t: TimeInterval = 1_000_000
+            let start = t
+            while t < start + 3 * 3600 {
+                h.appending(s(500, t), pollInterval: 4)
+                t += 4
+            }
+            let before = h.storedCount
+            // the clock jumps ahead: the reading is still taken and shown
+            h.appending(s(100, t + jump), pollInterval: 4)
+            #expect(h.raw.last?.importantCapacity == 100 * Self.g, "jump \(jump)")
+            #expect(h.storedCount >= before, "jump \(jump) trims nothing")
+            // the clock is right again: the next reading is the one shown
+            h.appending(s(120, t + 4), pollInterval: 4)
+            #expect(h.raw.last?.importantCapacity == 120 * Self.g, "jump \(jump)")
+            #expect(h.storedCount >= before, "jump \(jump) keeps the history")
+        }
+    }
+
+    /// A Mac that was off or asleep for days makes the same step forward and
+    /// there the time is real: the next readings confirm it and the history
+    /// ages, leaving the time off as a gap the chart shows.
+    @Test func asleepForFiveDaysAgesTheHistoryAndShowsAGap() {
+        var h = VolumeHistory()
+        var t: TimeInterval = 0
+        while t < 2 * 3600 {
+            h.appending(s(500, t), pollInterval: 4)
+            t += 4
+        }
+        let asleep = t
+        h.appending(s(500, asleep + 5 * 86_400), pollInterval: 4)
+        h.appending(s(500, asleep + 5 * 86_400 + 4), pollInterval: 4)
+        // and the polling goes on: two hours of samples after the sleep
+        var after = asleep + 5 * 86_400 + 8
+        while after < asleep + 5 * 86_400 + 2 * 3600 {
+            h.appending(s(500, after), pollInterval: 4)
+            after += 4
+        }
+        #expect(h.newest! > asleep + 86_400)          // the time is confirmed
+        let entries = h.chartEntries(range: HistoryRange.days7.seconds, now: h.newest!, pollInterval: 4)
+        let points = VolumeViewModel.chartPoints(entries, range: HistoryRange.days7.seconds,
+                                                 pollInterval: 4, cap: VolumeViewModel.chartPointCap)
+        // the five days off are a gap, not a line drawn across them
+        #expect(Set(points.map(\.segment)).count >= 2)
+        // and the history from before the sleep is still there
+        #expect(entries.contains { $0.size.timestamp < asleep })
+    }
+
+    /// A file whose `newest` a wrong clock left in the future recovers: the
+    /// readings that follow are the present, and the entries after them go.
+    @Test func futureNewestInAFileRecovers() throws {
+        var h = VolumeHistory()
+        for k in 0..<100 { h.appending(s(500, Double(k) * 4), pollInterval: 4) }
+        let future = (h.newest ?? 0) + 10 * 365 * 86_400
+        let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(h))
+        var json = try #require(object as? [String: Any])
+        json["newest"] = future
+        var loaded = try JSONDecoder().decode(VolumeHistory.self,
+                                              from: JSONSerialization.data(withJSONObject: json))
+        #expect(loaded.newest == future)
+        let real: TimeInterval = 500
+        loaded.appending(s(300, real), pollInterval: 4)
+        loaded.appending(s(310, real + 4), pollInterval: 4)
+        #expect(loaded.raw.last?.timestamp == real + 4)
+        #expect(loaded.newest! < future)
+    }
+
+    /// A clock that was set back takes the new time as the present and removes
+    /// the entries later than it; a step of some seconds changes nothing.
+    @Test func clockSetBackTakesTheNewTimeAsThePresent() {
+        var h = VolumeHistory()
+        var t: TimeInterval = 0
+        while t < 3 * 3600 {
+            h.appending(s(500, t), pollInterval: 4)
+            t += 4
+        }
+        let count = h.storedCount
+        let lastSample = t - 4
+        // a time sync of some seconds changes nothing visible
+        h.appending(s(480, lastSample - 5), pollInterval: 4)
+        #expect(h.newest == lastSample)
+        #expect(h.raw.last?.importantCapacity == 480 * Self.g)
+        #expect(h.storedCount >= count)
+        // the clock is set back by a day: the present takes it
+        let back = t - 86_400
+        h.appending(s(470, back), pollInterval: 4)
+        h.appending(s(471, back + 4), pollInterval: 4)
+        #expect(h.newest == back + 4)
+        #expect(h.raw.last?.timestamp == back + 4)
+        #expect(!h.raw.contains { $0.timestamp > back + 4 })
+    }
+
+    // MARK: the stored maximum
+
+    /// The maximum and the time of the minimum survive both rolls: the coarse
+    /// bucket is built from the whole aged bucket, not from its minimum.
+    @Test func maximumAndMinimumTimeSurviveBothRolls() {
+        var h = VolumeHistory()
+        var t: TimeInterval = 0
+        let end: TimeInterval = 30 * 86_400
+        while t < end {
+            // a spike of 900 GB once an hour, 100 GB in between
+            let free = Int(t) % 3600 == 0 ? 900 : 100
+            h.appending(s(free, t), pollInterval: 60)
+            t += 60
+        }
+        #expect(h.bucketsTenMinute.contains { $0.maxFree >= 900 * Self.g })
+        #expect(h.bucketsHour.contains { $0.maxFree >= 900 * Self.g })
+        #expect(h.bucketsHour.contains { $0.minFree <= 100 * Self.g })
+        #expect(h.bucketsHour.allSatisfy { $0.minFreeAt >= $0.start && $0.minFreeAt < $0.start + $0.width })
+    }
+
+    // MARK: the raw tier at a slow poll interval
+
+    /// Raw samples older than the raw window roll into buckets at any poll
+    /// interval: an hourly poll used to keep them all, because the raw tier
+    /// was only trimmed once it passed its cap.
+    @Test func hourlyPollingRollsRawSamplesByAge() {
+        var h = VolumeHistory()
+        var t: TimeInterval = 0
+        let end: TimeInterval = 45 * 86_400
+        while t < end {
+            h.appending(s(500, t), pollInterval: 3600)
+            t += 3600
+        }
+        let batch = Double(VolumeHistory.rawCap + VolumeHistory.rawTrimSlack)
+        let oldest = (h.raw.map(\.timestamp).min()) ?? 0
+        #expect(oldest >= (h.newest ?? 0) - VolumeHistory.rawWindow - batch)
+        #expect(h.raw.count <= 2)                     // one sample an hour
+        // and the history is still there, summarised into the tiers
+        #expect(h.bucketsMinute.count > 20)
+        #expect(h.bucketsTenMinute.count > 100)
+        #expect(h.bucketsHour.count > 400)
+        #expect(h.storedCount > 500)
+    }
+
+    /// A history is aged against the present whether or not its volume gave a
+    /// sample, so a drive that is never reconnected does not keep everything.
+    /// One wrong time ages nothing.
+    @Test func agingWithoutASampleAgesTheStore() {
+        func store() -> VolumeHistory {
+            var h = VolumeHistory()
+            var t: TimeInterval = 0
+            while t < 3600 {
+                h.appending(s(500, t), pollInterval: 4)
+                t += 4
+            }
+            return h
+        }
+        // a drive not seen for 31 days ages out
+        var gone = store()
+        gone.aging(31 * 86_400, pollInterval: 4)
+        gone.aging(31 * 86_400 + 3600, pollInterval: 4)
+        #expect(gone.storedCount == 0)
+        // one not seen for 5 days keeps its last 30 days
+        var kept = store()
+        kept.aging(5 * 86_400, pollInterval: 4)
+        kept.aging(5 * 86_400 + 3600, pollInterval: 4)
+        #expect(kept.storedCount > 0)
+        // one wrong time removes nothing, and the next reading recovers
+        var wrong = store()
+        let count = wrong.storedCount
+        wrong.aging(10 * 365 * 86_400, pollInterval: 4)
+        #expect(wrong.storedCount == count)
+        wrong.aging(3604, pollInterval: 4)
+        #expect(wrong.storedCount == count)
     }
 
     // MARK: merging and coding

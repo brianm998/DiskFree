@@ -465,3 +465,254 @@ struct VolumeFilterTests {
     @Test func rootKept() { #expect(keep(ro: true, root: true)) }
     @Test func nonLocalSkipped() { #expect(!keep(ro: false, local: false)) }
 }
+
+/// The tiered histories as the real `Manager` keeps them: the poll interval
+/// each loop runs at, the clock, and the volumes that stop answering.
+struct TieredHistoryManagerTests {
+    static let g = SizeInfo.oneGiga
+
+    static func share(_ path: String) -> NetworkVolume {
+        NetworkVolume(username: "u", remoteHost: "h", remotePath: "/p", localMount: path, type: "smbfs")
+    }
+
+    static func size(_ ts: TimeInterval) -> SizeInfo {
+        SizeInfo(importantCapacity: 500 * Self.g, opportunisticCapacity: 500 * Self.g,
+                 totalCapacity: 1000 * Self.g, timestamp: ts)
+    }
+
+    static func vol(_ name: String, _ path: String) -> LocalVolume {
+        LocalVolume(name: name, mountPoint: path, userVisibleMountPoint: path,
+                    isInternal: true, isEjectable: false)
+    }
+
+    func tempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// A Manager with a clock seam, a network share and a local volume.
+    func manager(clock: Locked<Date>, dir: URL, free: Locked<Int>? = nil) async -> Manager {
+        let m = Manager()
+        await m.setRecordDirectory(dir)
+        await m.setClock { clock.value }
+        let size = free
+        await m.setOverrides(mountListing: { [Self.share("/mnt/share")] },
+                             networkSize: { _, ts in
+            SizeInfo(importantCapacity: size?.value ?? 500 * Self.g,
+                     opportunisticCapacity: size?.value ?? 500 * Self.g,
+                     totalCapacity: 1000 * Self.g, timestamp: ts)
+        })
+        await m.setLocalProbe(.fake(mountOn: { $0 },
+                                    capacity: { _ in (size?.value ?? 500 * Self.g, size?.value ?? 500 * Self.g) },
+                                    free: size?.value ?? 500 * Self.g,
+                                    total: 1000 * Self.g))
+        await m.set(volumes: [Self.vol("disk", "/disk")])
+        return m
+    }
+
+    /// A network share polled every 30 s and a local volume polled every 60 s,
+    /// for a simulated day without interruption: no bucket is marked as gapped,
+    /// and the 24-hour, 7-day and 30-day charts are one line.  Before the poll
+    /// interval was passed to the store, every 1-minute bucket of the share was
+    /// marked and its line fell apart into points.
+    @Test func aDayOfPollingMarksNoBucketAndDrawsOneLine() async throws {
+        let dir = try tempDir()
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = Locked(t0)
+        let m = await manager(clock: clock, dir: dir)
+        await m.setPollIntervals(local: 60, network: 30)
+
+        var now = t0
+        for i in 0..<2_880 {                     // a day at 30 s
+            now = now.addingTimeInterval(30)
+            clock.value = now
+            _ = try await m.recordNetworkVolumeSizes()
+            if i % 2 == 1 { _ = try await m.recordLocalVolumeSizes() }   // every 60 s
+        }
+
+        let share = try #require(await m.networkVolumeHistories()["/mnt/share"])
+        #expect(share.bucketsMinute.allSatisfy { !$0.hasGap })
+        #expect(share.bucketsTenMinute.allSatisfy { !$0.hasGap })
+        #expect(share.gapCount == 0)
+        #expect(share.bucketsMinute.count > 20)          // the day is really stored
+        for range in [TimeInterval(86_400), 604_800, 2_592_000] {
+            let entries = share.chartEntries(range: range, now: share.newest!, pollInterval: 30)
+            let points = VolumeViewModel.chartPoints(entries, range: range, pollInterval: 30,
+                                                     cap: VolumeViewModel.chartPointCap)
+            #expect(Set(points.map(\.segment)) == [0], "range \(range)")
+            #expect(points.count > 1, "range \(range)")
+        }
+
+        let disk = try #require(await m.localVolumeHistories()["/disk"])
+        #expect(disk.bucketsMinute.allSatisfy { !$0.hasGap })
+        #expect(disk.gapCount == 0)
+        for range in [TimeInterval(86_400), 604_800, 2_592_000] {
+            let entries = disk.chartEntries(range: range, now: disk.newest!, pollInterval: 60)
+            let points = VolumeViewModel.chartPoints(entries, range: range, pollInterval: 60,
+                                                     cap: VolumeViewModel.chartPointCap)
+            #expect(Set(points.map(\.segment)) == [0], "local range \(range)")
+        }
+    }
+
+    /// A real interruption still breaks the line: the share stops answering for
+    /// half an hour and comes back.
+    @Test func aRealInterruptionStillBreaksTheLine() async throws {
+        let dir = try tempDir()
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = Locked(t0)
+        let m = await manager(clock: clock, dir: dir)
+        await m.setPollIntervals(local: 60, network: 30)
+
+        var now = t0
+        for _ in 0..<240 {                        // two hours at 30 s
+            now = now.addingTimeInterval(30)
+            clock.value = now
+            _ = try await m.recordNetworkVolumeSizes()
+        }
+        // the share does not answer for half an hour
+        now = now.addingTimeInterval(30 * 60)
+        clock.value = now
+        _ = try await m.recordNetworkVolumeSizes()
+        for _ in 0..<10 {
+            now = now.addingTimeInterval(30)
+            clock.value = now
+            _ = try await m.recordNetworkVolumeSizes()
+        }
+        let share = try #require(await m.networkVolumeHistories()["/mnt/share"])
+        let entries = share.chartEntries(range: 86_400, now: share.newest!, pollInterval: 30)
+        let points = VolumeViewModel.chartPoints(entries, range: 86_400, pollInterval: 30,
+                                                 cap: VolumeViewModel.chartPointCap)
+        #expect(Set(points.map(\.segment)).count >= 2)
+    }
+
+    /// The interval the loop runs at, changed while the app runs: the samples
+    /// the old, longer spacing still describes are not marked as a gap.
+    @Test func shorteningTheIntervalMarksNothing() async throws {
+        let dir = try tempDir()
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = Locked(t0)
+        let m = await manager(clock: clock, dir: dir)
+        await m.setPollIntervals(local: 60, network: 30)
+
+        var now = t0
+        for _ in 0..<120 {                        // two hours at 30 s
+            now = now.addingTimeInterval(30)
+            clock.value = now
+            _ = try await m.recordNetworkVolumeSizes()
+        }
+        // the preference changes to 5 s while the app runs
+        await m.setPollIntervals(local: 60, network: 5)
+        for _ in 0..<120 {
+            now = now.addingTimeInterval(5)
+            clock.value = now
+            _ = try await m.recordNetworkVolumeSizes()
+        }
+        let share = try #require(await m.networkVolumeHistories()["/mnt/share"])
+        #expect(share.gapCount == 0)
+        #expect(share.bucketsMinute.allSatisfy { !$0.hasGap })
+    }
+
+    /// A drive that is never reconnected is aged like any other: one not seen
+    /// for 31 days is gone, one not seen for 5 days keeps its last 30 days.
+    @Test func aDriveNotSeenFor31DaysIsForgotten() async throws {
+        func run(days: TimeInterval) async throws -> Int {
+            let dir = try tempDir()
+            let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+            let clock = Locked(t0)
+            let m = await manager(clock: clock, dir: dir)
+            await m.setPollIntervals(local: 60, network: 30)
+            var now = t0
+            for _ in 0..<60 {                     // an hour of samples at 60 s
+                now = now.addingTimeInterval(60)
+                clock.value = now
+                _ = try await m.recordLocalVolumeSizes()
+            }
+            #expect(await m.localVolumeHistories().count == 1)
+            // the drive is unplugged: no sample at all, and the poll loop
+            // still runs, hourly
+            await m.set(volumes: [])
+            while now < t0.addingTimeInterval(days) {
+                now = now.addingTimeInterval(Manager.agingInterval)
+                clock.value = min(now, t0.addingTimeInterval(days))
+                _ = try await m.recordLocalVolumeSizes()
+            }
+            return await m.localVolumeHistories().count
+        }
+        #expect(try await run(days: 31 * 86_400) == 0)
+        #expect(try await run(days: 5 * 86_400) == 1)
+    }
+
+    /// One wrong clock reading does not empty the histories of every drive.
+    @Test func oneWrongClockReadingEmptiesNothing() async throws {
+        let dir = try tempDir()
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = Locked(t0)
+        let m = await manager(clock: clock, dir: dir)
+        await m.setPollIntervals(local: 60, network: 30)
+        var now = t0
+        for _ in 0..<120 {
+            now = now.addingTimeInterval(60)
+            clock.value = now
+            _ = try await m.recordLocalVolumeSizes()
+        }
+        let before = try #require(await m.localVolumeHistories()["/disk"]).storedCount
+        // a reading ten years in the future: one wrong time empties nothing
+        clock.value = t0.addingTimeInterval(10 * 365 * 86_400)
+        _ = try await m.recordLocalVolumeSizes()
+        #expect(try #require(await m.localVolumeHistories()["/disk"]).storedCount >= before)
+        // and the clock is right again: still nothing lost
+        clock.value = t0.addingTimeInterval(7260)
+        _ = try await m.recordLocalVolumeSizes()
+        #expect(try #require(await m.localVolumeHistories()["/disk"]).storedCount >= before)
+    }
+
+    /// A clock that jumped ahead still shows the reading taken last, and the
+    /// low-space warning is raised for it.
+    @Test @MainActor func aClockJumpStillShowsTheNextReadingAndWarns() async throws {
+        let vm = ViewModel()
+        vm.persistsToDisk = false
+        vm.preferences.soundVoiceOnWarnings = true
+        vm.preferences.soundVoiceOnErrors = false
+        vm.preferences.lowSpaceWarningThresholdGigs = 200
+        let said = Locked<[String]>([])
+        vm.speak = { message, _ in said.value.append(message) }
+        let volume = Self.vol("disk", "/disk")
+        vm.localVolumes = [VolumeViewModel(volume: volume, color: .blue, preferences: vm.preferences)]
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = Locked(t0)
+        let free = Locked(500 * Self.g)
+        let m = vm.manager
+        await m.setClock { clock.value }
+        await m.setRecordDirectory(try tempDir())
+        await m.setLocalProbe(.fake(mountOn: { $0 },
+                                    capacity: { _ in (free.value, free.value) },
+                                    free: free.value, total: 1000 * Self.g))
+        await m.set(volumes: [volume])
+        await m.setPollIntervals(local: 60, network: 30)
+
+        func poll() async {
+            let records = try? await m.recordLocalVolumeSizes()
+            let histories = await m.localVolumeHistories()
+            await vm.localRecordViewUpdate(records: records ?? [:], histories: histories)
+        }
+
+        clock.value = t0
+        free.value = 500 * Self.g
+        await poll()
+        #expect(said.value.isEmpty)
+
+        // the clock jumps ten years ahead: the reading is still taken
+        clock.value = t0.addingTimeInterval(10 * 365 * 86_400)
+        await poll()
+
+        // the clock is right again and the volume is nearly full
+        clock.value = t0.addingTimeInterval(60)
+        free.value = 100 * Self.g
+        await poll()
+
+        #expect(vm.localVolumes.first?.lastSize?.importantCapacity == 100 * Self.g)
+        #expect(said.value.contains { $0.contains("Low Disk Space Warning") })
+    }
+}
