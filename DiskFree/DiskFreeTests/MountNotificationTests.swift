@@ -67,9 +67,9 @@ struct MountNotificationTests {
         let a = vm.localVolumes.first { $0.volume.name == "A" }!
         let b = vm.localVolumes.first { $0.volume.name == "B" }!
         a.sizes = [size(freeGB: 100, totalGB: 200)]; a.lastSize = a.sizes.last
-        a.history = VolumeHistory.seeded(with: a.sizes)
+        a.history = VolumeHistory.seeded(with: a.sizes, pollInterval: 4)
         b.sizes = [size(freeGB: 900, totalGB: 1000)]; b.lastSize = b.sizes.last
-        b.history = VolumeHistory.seeded(with: b.sizes)
+        b.history = VolumeHistory.seeded(with: b.sizes, pollInterval: 4)
         vm.applyColors()
         #expect(b.isMostEmpty && a.isMostFull)
         let before = vm.chartRange(showFree: true, showUsed: false)

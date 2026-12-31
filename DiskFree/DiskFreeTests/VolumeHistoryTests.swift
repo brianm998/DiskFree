@@ -22,7 +22,7 @@ struct VolumeHistoryTests {
         var h = VolumeHistory()
         var t: TimeInterval = 0
         while t < 30 * 86_400 {
-            h.appending(s(500, t))
+            h.appending(s(500, t), pollInterval: 4)
             t += 4
         }
         let expectedNewest: TimeInterval = 30 * 86_400 - 4
@@ -47,7 +47,7 @@ struct VolumeHistoryTests {
         while t < now {
             // a one-minute dip right at dipAt, 60 s cadence otherwise
             let free = (t >= dipAt && t < dipAt + 60) ? 10 : 500
-            h.appending(s(free, t))
+            h.appending(s(free, t), pollInterval: 60)
             t += 60
         }
         // the bucket covering the dip carries it as its minimum
@@ -68,27 +68,34 @@ struct VolumeHistoryTests {
 
     @Test func bucketBoundariesAndRolls() {
         var h = VolumeHistory()
-        h.appending(s(500, 100_000))            // the newest sample
-        h.appending(s(400, 92_800))             // age 2 h: a 1-minute bucket
+        h.appending(s(500, 100_000), pollInterval: 4)            // the newest sample
+        h.appending(s(400, 92_800), pollInterval: 4)             // age 2 h: a 1-minute bucket
         #expect(h.bucketsMinute.count == 1)
         #expect(h.bucketsMinute[0].start == 92_760)
         #expect(h.bucketsMinute[0].minFree == 400 * Self.g)
         // another sample in the same cell absorbs into it
-        h.appending(s(300, 92_801))
+        h.appending(s(300, 92_801), pollInterval: 4)
         #expect(h.bucketsMinute.count == 1)
         #expect(h.bucketsMinute[0].count == 2)
         #expect(h.bucketsMinute[0].minFree == 300 * Self.g)
         // the next cell opens a new bucket, completing the first
-        h.appending(s(500, 92_820))
+        h.appending(s(500, 92_820), pollInterval: 4)
         #expect(h.bucketsMinute.count == 2)
         #expect(h.bucketsMinute[1].start == 92_820)
         // a sample aged past 24 hours goes straight to the 10-minute tier
-        h.appending(s(450, 100_000 - 25 * 3_600))
+        h.appending(s(450, 100_000 - 25 * 3_600), pollInterval: 4)
         #expect(h.bucketsTenMinute.count == 1)
         // moving the newest past 24 hours rolls the 1-minute buckets into it
         let cellStart = h.bucketsMinute[0].start
-        h.appending(s(500, cellStart + VolumeHistory.minuteEnd + 3_600))
-        #expect(h.bucketsMinute.isEmpty)
+        h.appending(s(500, cellStart + VolumeHistory.minuteEnd + 3_600), pollInterval: 4)
+        // the 1-minute buckets are gone, rolled into the 10-minute tier.  The
+        // tier itself is no longer empty: the raw sample from 23 hours ago has
+        // aged out of the raw window by now, so it summarises into the
+        // 1-minute tier instead of staying full resolution (raw rolls by age
+        // at any poll interval, decision 4528)
+        let left = h.bucketsMinute.map(\.start)
+        #expect(!left.contains(cellStart))
+        #expect(!left.contains(92_820))
         let rolled = h.bucketsTenMinute.first { $0.start == 92_400 }
         #expect(rolled != nil)
         #expect(rolled?.count == 3)             // the two 1-minute buckets merged
@@ -103,12 +110,12 @@ struct VolumeHistoryTests {
         var h = VolumeHistory()
         // raw samples across several display buckets of the 1-hour range
         for t in stride(from: TimeInterval(99_900), through: 100_000, by: 4) {
-            h.appending(s(500, t))
+            h.appending(s(500, t), pollInterval: 4)
         }
         // a 1-minute bucket with a gap inside it (30 s between two samples)
-        h.appending(s(500, 96_360))             // age 1 h: the 1-minute bucket
-        h.appending(s(500, 96_364))             // 4 s later
-        h.appending(s(500, 96_394))             // 30 s later: inside the gap rule
+        h.appending(s(500, 96_360), pollInterval: 4)             // age 1 h: the 1-minute bucket
+        h.appending(s(500, 96_364), pollInterval: 4)             // 4 s later
+        h.appending(s(500, 96_394), pollInterval: 4)             // 30 s later: inside the gap rule
         #expect(h.bucketsMinute.count == 1)
         #expect(h.bucketsMinute[0].hasGap)
         let entries = h.chartEntries(range: 3_600, now: 100_000, pollInterval: 4)
@@ -131,7 +138,7 @@ struct VolumeHistoryTests {
             if !inMissingCell { samples.append(s(500, t)) }
             t += 4
         }
-        let h = VolumeHistory.seeded(with: samples)
+        let h = VolumeHistory.seeded(with: samples, pollInterval: 4)
         let newest = h.newest ?? 0
         // the missing cell leaves no bucket behind
         #expect(!h.bucketsMinute.contains { $0.start == missing })
@@ -149,11 +156,11 @@ struct VolumeHistoryTests {
 
     @Test func clockMovingBackwardsUpdatesByTimestamp() {
         var h = VolumeHistory()
-        h.appending(s(500, 100_000))            // the newest sample
-        h.appending(s(400, 92_761))             // age 2 h: a 1-minute bucket
+        h.appending(s(500, 100_000), pollInterval: 4)            // the newest sample
+        h.appending(s(400, 92_761), pollInterval: 4)             // age 2 h: a 1-minute bucket
         #expect(h.newest == 100_000)
         // a sample inside the existing bucket, older than its last one
-        h.appending(s(300, 92_760))
+        h.appending(s(300, 92_760), pollInterval: 4)
         #expect(h.newest == 100_000)            // the clock did not move back
         let b = h.bucketsMinute[0]
         #expect(b.count == 2)
@@ -162,7 +169,7 @@ struct VolumeHistoryTests {
         #expect(b.lastAt == 92_761)             // the last stays the newest in the bucket
         #expect(b.lastFree == 400 * Self.g)
         // a sample older than everything stored is dropped
-        h.appending(s(100, 100_000 - 3_000_000))
+        h.appending(s(100, 100_000 - 3_000_000), pollInterval: 4)
         #expect(h.storedCount == 2)             // the raw sample plus the bucket
         #expect(h.newest == 100_000)
     }
@@ -176,28 +183,28 @@ struct VolumeHistoryTests {
         var a = VolumeHistory()
         var t: TimeInterval = 0
         while t < 3_600 {
-            a.appending(s(500, t))
+            a.appending(s(500, t), pollInterval: 4)
             t += 4
         }
         var b = VolumeHistory()
         t = 0
         while t < 30 * 86_400 {
-            b.appending(s(500, t))
+            b.appending(s(500, t), pollInterval: 4)
             t += 4
         }
         // settle the raw tier of the 30-day store to its trimmed size, so the
         // measured window contains no raw-trim burst in either store
         while b.raw.count > 901 {
-            b.appending(s(500, (b.newest ?? 0) + 4))
+            b.appending(s(500, (b.newest ?? 0) + 4), pollInterval: 4)
         }
         // the same 15-poll sequence on top of each store
         var da = 0, db = 0
         for _ in 0..<15 {
             let beforeA = a.workCount
-            a.appending(s(500, (a.newest ?? 0) + 4))
+            a.appending(s(500, (a.newest ?? 0) + 4), pollInterval: 4)
             da += a.workCount - beforeA
             let beforeB = b.workCount
-            b.appending(s(500, (b.newest ?? 0) + 4))
+            b.appending(s(500, (b.newest ?? 0) + 4), pollInterval: 4)
             db += b.workCount - beforeB
         }
         // both bounded per poll ...
@@ -219,7 +226,7 @@ struct VolumeHistoryTests {
         func add(_ from: TimeInterval, _ to: TimeInterval) {
             var t = from
             while t < to {
-                h.appending(s(500, t))
+                h.appending(s(500, t), pollInterval: 60)
                 t += 60
             }
         }
@@ -239,8 +246,8 @@ struct VolumeHistoryTests {
     // MARK: merging and coding
 
     @Test func mergedCombinesStores() {
-        let a = VolumeHistory.seeded(with: [s(500, 1_000), s(500, 1_004)])
-        let b = VolumeHistory.seeded(with: [s(400, 1_002), s(400, 1_006)])
+        let a = VolumeHistory.seeded(with: [s(500, 1_000), s(500, 1_004)], pollInterval: 4)
+        let b = VolumeHistory.seeded(with: [s(400, 1_002), s(400, 1_006)], pollInterval: 4)
         let m = VolumeHistory.merged(a, b)
         #expect(m.raw.count == 4)
         #expect(m.raw.map(\.timestamp) == [1_000, 1_002, 1_004, 1_006])
@@ -250,7 +257,7 @@ struct VolumeHistoryTests {
     @Test func codableRoundTripKeepsTiersAndDropsCounters() throws {
         var h = VolumeHistory()
         for t in stride(from: TimeInterval(0), to: 7_200, by: 4) {
-            h.appending(s(500, t))
+            h.appending(s(500, t), pollInterval: 4)
         }
         let data = try JSONEncoder().encode(h)
         let json = try #require(String(data: data, encoding: .utf8))

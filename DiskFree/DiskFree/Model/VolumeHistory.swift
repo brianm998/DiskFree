@@ -24,9 +24,24 @@ import Foundation
  one poll does does not grow with the length of the history.  `workCount`
  counts bucket visits (reads and writes) as a test seam for that.
 
- A clock that moves backwards never corrupts the store: a sample inside an
- existing bucket updates that bucket by timestamp, and a sample older than
- everything stored is dropped.
+ A clock that moves never corrupts the store, and never freezes it either:
+
+ - a sample inside an existing bucket updates that bucket by timestamp, and
+   a sample older than everything stored is dropped;
+ - the reading taken last always reaches the raw tier, so the value shown is
+   the last reading and not the one with the highest timestamp;
+ - a timestamp far in the future is a clock that jumped ahead: the reading
+   is kept and shown, but the store's present does not move and nothing is
+   trimmed or rolled until later readings confirm the new time (a Mac that
+   was asleep for days does exactly this, and there the time is real, so its
+   history ages as soon as the next readings confirm it);
+ - a timestamp clearly before the present is a clock that was set back: the
+   present takes it and the entries later than it are removed;
+ - a small step (a time sync of some seconds) changes nothing.
+
+ Every caller passes the poll interval the loop really runs at: the gap rule
+ of a bucket is measured against it (decision 4512), so a store of samples
+ taken every 30 seconds is not marked as gapped by a caller that assumes 4.
 
  */
 
@@ -91,6 +106,10 @@ public struct HistoryBucket: Codable, Sendable, Equatable {
     /// set when two samples inside the bucket were more than three poll
     /// intervals apart (decision 4512): the chart breaks its line there
     public var hasGap: Bool
+    /// the spacing measured before the bucket's last sample: a poll interval
+    /// that has just been made shorter is not a gap for the samples the old,
+    /// longer spacing still describes (decision 4512's rule for raw samples)
+    var lastSpacing: TimeInterval?
 
     init(start: TimeInterval, width: TimeInterval, sample: SizeInfo) {
         self.start = start
@@ -103,12 +122,33 @@ public struct HistoryBucket: Codable, Sendable, Equatable {
         self.totalCapacity = sample.totalCapacity
         self.count = 1
         self.hasGap = false
+        self.lastSpacing = nil
+    }
+
+    /// The coarse bucket covering an aged bucket's cell.  It is built from
+    /// the whole aged bucket, so the maximum and the time of the minimum
+    /// survive the roll and are not lost with the aged bucket.
+    init(coarsened aged: HistoryBucket, start: TimeInterval, width: TimeInterval) {
+        self.start = start
+        self.width = width
+        self.minFree = aged.minFree
+        self.minFreeAt = aged.minFreeAt
+        self.maxFree = aged.maxFree
+        self.lastFree = aged.lastFree
+        self.lastAt = aged.lastAt
+        self.totalCapacity = aged.totalCapacity
+        self.count = aged.count
+        self.hasGap = aged.hasGap
+        self.lastSpacing = aged.lastSpacing
     }
 
     /// folds one more sample into the bucket
     mutating func absorb(_ sample: SizeInfo, pollInterval: TimeInterval) {
-        // the spacing to the previous sample is measured before lastAt moves
+        // the spacing to the previous sample is measured before lastAt moves,
+        // and the spacing before that is the one the gap rule is measured
+        // against (decision 4512)
         let spacing = sample.timestamp - lastAt
+        let previousSpacing = lastSpacing
         if sample.importantCapacity < minFree {
             minFree = sample.importantCapacity
             minFreeAt = sample.timestamp
@@ -117,10 +157,19 @@ public struct HistoryBucket: Codable, Sendable, Equatable {
         if sample.timestamp >= lastAt {
             lastFree = sample.importantCapacity
             lastAt = sample.timestamp
+            // the spacing of a sample that moved the bucket forward is the one
+            // the next sample is measured against; an older sample leaves it be
+            lastSpacing = spacing
         }
         totalCapacity = sample.totalCapacity
         count += 1
-        if spacing > 3 * pollInterval { hasGap = true }
+        // decision 4512's rule, the one the raw samples and the legend use: a
+        // spacing only reads as a gap when it is more than three poll
+        // intervals and more than three times the spacing before it, so the
+        // first samples after the interval was shortened are not marked
+        if spacing > 3 * pollInterval, spacing > 3 * (previousSpacing ?? 0) {
+            hasGap = true
+        }
     }
 
     /// the value the chart plots for this bucket: the minimum free space, at
@@ -143,6 +192,7 @@ public struct HistoryBucket: Codable, Sendable, Equatable {
         if other.lastAt >= lastAt {
             lastFree = other.lastFree
             lastAt = other.lastAt
+            lastSpacing = other.lastSpacing
         }
         totalCapacity = other.totalCapacity
         count += other.count
@@ -187,13 +237,30 @@ public struct VolumeHistory: Codable, Sendable {
     /// raw samples kept at full resolution (900 at the default 4 s interval)
     static let rawCap = 900
     /// raw is trimmed in batches once it passes the cap plus this slack, so
-    /// one poll does not pay a per-sample trim
+    /// one poll does not pay a per-sample trim; the same batch bounds the
+    /// samples that age out of the raw window at a slow poll interval
     static let rawTrimSlack = 225
+
+    /// How far a timestamp may run ahead of the store's present before it is
+    /// read as a clock that jumped ahead rather than a slow poll or a real
+    /// gap: an hour, the raw window, and never less than ten polls.
+    static func forwardStep(pollInterval: TimeInterval) -> TimeInterval {
+        max(Self.rawWindow, 10 * pollInterval)
+    }
+
+    /// How far behind the present a timestamp may be before the clock is read
+    /// as having been set back rather than as an old sample: four hours, the
+    /// raw window and a slow probe, so a migration's late samples still land
+    /// in the bucket their age puts them in.
+    static func backwardStep(pollInterval: TimeInterval) -> TimeInterval {
+        max(4 * Self.rawWindow, 10 * pollInterval)
+    }
 
     // MARK: stored state
 
     /// full-resolution samples (a few aged ones may remain until the next
-    /// batched trim)
+    /// batched trim), in the order the samples were taken: the last one is
+    /// the reading shown
     public var raw: [SizeInfo] = []
     /// 1-minute buckets, oldest first
     public var bucketsMinute: [HistoryBucket] = []
@@ -201,8 +268,17 @@ public struct VolumeHistory: Codable, Sendable {
     public var bucketsTenMinute: [HistoryBucket] = []
     /// 1-hour buckets, oldest first
     public var bucketsHour: [HistoryBucket] = []
-    /// the newest timestamp stored; nil while empty
+    /// the store's present: the newest timestamp the store has taken as its
+    /// own time.  A reading whose timestamp runs far ahead does not move it
+    /// until later readings confirm the new time, so it is not the highest
+    /// timestamp stored; nil while empty
     public var newest: TimeInterval?
+
+    /// A time the store has seen that later readings have not confirmed yet:
+    /// a clock that jumped ahead, or one that was set back.  Held in memory
+    /// only: a relaunch takes the file's newest as the present, and a reading
+    /// later than it is dropped then.
+    private var unconfirmed: TimeInterval?
 
     // MARK: counters (not persisted)
 
@@ -231,6 +307,42 @@ public struct VolumeHistory: Codable, Sendable {
         newest = try c.decodeIfPresent(TimeInterval?.self, forKey: .newest) ?? nil
     }
 
+    /// Decodes one stored volume, skipping an entry that cannot be decoded
+    /// instead of losing the whole history: one damaged value must not take
+    /// the rest of the file with it (the caller logs what it skipped).
+    public static func decodeSkippingDamagedEntries(from data: Data) throws -> VolumeHistory {
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw DecodingError.dataCorrupted(DecodingError.Context(
+                codingPath: [], debugDescription: "a stored volume is not a JSON object"))
+        }
+        var h = VolumeHistory()
+        h.raw = Self.skippingDamaged(object["raw"], SizeInfo.self, "raw sample")
+        h.bucketsMinute = Self.skippingDamaged(object["bucketsMinute"], HistoryBucket.self, "1-minute bucket")
+        h.bucketsTenMinute = Self.skippingDamaged(object["bucketsTenMinute"], HistoryBucket.self, "10-minute bucket")
+        h.bucketsHour = Self.skippingDamaged(object["bucketsHour"], HistoryBucket.self, "1-hour bucket")
+        if let n = object["newest"] as? NSNumber { h.newest = n.doubleValue }
+        return h
+    }
+
+    /// Decodes the entries of one stored tier one by one: an entry that
+    /// cannot be decoded is logged and skipped, the ones around it are kept.
+    private static func skippingDamaged<T: Decodable>(_ value: Any?, _ type: T.Type,
+                                                      _ what: String) -> [T] {
+        guard let array = value as? [Any] else { return [] }
+        var out: [T] = []
+        out.reserveCapacity(array.count)
+        for element in array {
+            guard let fragment = try? JSONSerialization.data(withJSONObject: element),
+                  let decoded = try? JSONDecoder().decode(T.self, from: fragment)
+            else {
+                Log.persistence.error("skipping a stored \(what, privacy: .public) that cannot be decoded")
+                continue
+            }
+            out.append(decoded)
+        }
+        return out
+    }
+
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(raw, forKey: .raw)
@@ -246,9 +358,10 @@ public struct VolumeHistory: Codable, Sendable {
     }
 
     /// a store seeded from samples (migration and tests); the samples are
-    /// summarised through the same code a live poll runs
+    /// summarised through the same code a live poll runs, at the poll
+    /// interval the samples were really taken at
     public static func seeded(with samples: [SizeInfo],
-                              pollInterval: TimeInterval = 4) -> VolumeHistory {
+                              pollInterval: TimeInterval) -> VolumeHistory {
         var h = VolumeHistory()
         for s in samples.sorted(by: { $0.timestamp < $1.timestamp }) {
             h.appending(s, pollInterval: pollInterval)
@@ -285,44 +398,159 @@ public struct VolumeHistory: Codable, Sendable {
     // MARK: appending
 
     /// Adds one sample, summarising it into the right tier and rolling and
-    /// trimming the tiers the newest timestamp has aged past.  Returns how
+    /// trimming the tiers the store's present has aged past.  Returns how
     /// many bucket cells were opened (each completes the bucket before it).
     /// A sample older than everything stored is dropped; a clock that moved
-    /// backwards updates the bucket its timestamp falls in.
+    /// backwards updates the bucket its timestamp falls in.  The sample
+    /// always reaches the raw tier while it is within the raw window of the
+    /// present, so the reading taken last is the one shown.
     @discardableResult
     public mutating func appending(_ sample: SizeInfo,
-                                   pollInterval: TimeInterval = 4) -> Int {
+                                   pollInterval: TimeInterval) -> Int {
         let t = sample.timestamp
-        let now = max(newest ?? t, t)
+        let aged = clockStep(to: t, pollInterval: pollInterval)
         var opened = 0
 
         if t >= (newest ?? t) - Self.rawWindow {
-            // within the raw window of the newest sample: full resolution
+            // within the raw window of the present: full resolution
             raw.append(sample)
         } else {
             // an old sample (migration, or a clock that moved backwards):
             // summarise it into the bucket its age puts it in
-            opened += routeToBucket(sample, now: now, pollInterval: pollInterval)
+            opened += routeToBucket(sample, now: newest ?? t, pollInterval: pollInterval)
         }
-        newest = now
 
-        // raw samples that have aged out of the window roll into buckets,
-        // trimmed in batches so one poll pays at most one batch
-        if raw.count > Self.rawCap + Self.rawTrimSlack {
-            let aged = raw.filter { $0.timestamp < now - Self.rawWindow }
-            if !aged.isEmpty {
-                raw.removeAll { $0.timestamp < now - Self.rawWindow }
-                for s in aged.sorted(by: { $0.timestamp < $1.timestamp }) {
-                    opened += routeToBucket(s, now: now, pollInterval: pollInterval)
-                }
+        if aged {
+            opened += rollAgedRaw(now: newest ?? t, pollInterval: pollInterval)
+            // buckets that have aged past their tier roll into the coarser one
+            opened += rollMinuteBuckets(now: newest ?? t)
+            opened += rollTenMinuteBuckets(now: newest ?? t)
+            trimHourBuckets(now: newest ?? t)
+        }
+
+        return opened
+    }
+
+    /// Ages the store against `now` without adding a sample: the raw tier
+    /// rolls, the tiers roll and the retention trims, as they do on a poll.
+    /// A volume that gives no sample (a drive that is not connected) still
+    /// ages, so its history does not stay on disk for ever.  The clock is
+    /// guarded the same way a sample is: one wrong time ages nothing.
+    public mutating func aging(_ now: TimeInterval, pollInterval: TimeInterval) {
+        guard clockStep(to: now, pollInterval: pollInterval) else { return }
+        let present = newest ?? now
+        _ = rollAgedRaw(now: present, pollInterval: pollInterval)
+        _ = rollMinuteBuckets(now: present)
+        _ = rollTenMinuteBuckets(now: present)
+        trimHourBuckets(now: present)
+    }
+
+    /// Moves the store's present to a new timestamp, and says whether the
+    /// time-based work (the raw roll, the bucket rolls, the retention trim)
+    /// may run against it now.
+    ///
+    /// A timestamp far in the future is a clock that jumped ahead: the
+    /// reading is kept, but the present does not move and nothing ages until
+    /// later readings confirm the new time, so one wrong time neither trims
+    /// nor rolls the history.  A Mac that was off or asleep for days makes
+    /// the same step, and there the time is real: the next readings confirm
+    /// it and the history ages as it does at any other poll.
+    ///
+    /// A timestamp clearly before the present is a clock that was set back:
+    /// the present takes it, the entries later than it are removed, and the
+    /// store goes on.  A step of some seconds changes nothing.
+    private mutating func clockStep(to t: TimeInterval, pollInterval: TimeInterval) -> Bool {
+        guard let present = newest else {
+            // the first reading of a run, or of a file just loaded: it is the
+            // present, and anything stored after it (a file whose newest a
+            // wrong clock left in the future) goes
+            newest = t
+            if storedCount > 0 { removeEntriesLaterThan(t) }
+            return true
+        }
+        let forward = Self.forwardStep(pollInterval: pollInterval)
+        let backward = Self.backwardStep(pollInterval: pollInterval)
+
+        if t < present - backward {
+            if let held = unconfirmed, t >= held - backward {
+                // confirmed: the clock was set back, and the new time is the
+                // present.  The entries later than it are removed.
+                removeEntriesLaterThan(t)
+                newest = t
+                unconfirmed = nil
+                return true
             }
+            // one reading before the present: held until the next one agrees
+            unconfirmed = t
+            return false
         }
 
-        // buckets that have aged past their tier roll into the coarser one
-        opened += rollMinuteBuckets(now: now)
-        opened += rollTenMinuteBuckets(now: now)
-        trimHourBuckets(now: now)
+        if t > present + forward {
+            if let held = unconfirmed, t >= held - forward {
+                // confirmed: the new time is the present, and the history
+                // ages as it does at any other poll
+                newest = max(present, t)
+                unconfirmed = nil
+                return true
+            }
+            unconfirmed = t
+            return false
+        }
 
+        // an ordinary step, or a step back of some seconds: the present stays
+        // at the newest reading, so a time sync of some seconds changes nothing
+        newest = max(present, t)
+        unconfirmed = nil
+        return true
+    }
+
+    /// Removes everything stored after `t`: a clock that was set back took
+    /// those entries with a time that never was.
+    private mutating func removeEntriesLaterThan(_ t: TimeInterval) {
+        raw.removeAll { $0.timestamp > t }
+        bucketsMinute.removeAll { $0.start >= t }
+        bucketsTenMinute.removeAll { $0.start >= t }
+        bucketsHour.removeAll { $0.start >= t }
+        // a reading the store has not confirmed either
+        if let held = unconfirmed, held > t { unconfirmed = nil }
+    }
+
+    /// Clears the gap marks a version 1 file carries.  That version measured
+    /// the spacing against a four-second poll interval whatever the volume
+    /// was polled at, so a share polled every 30 seconds had every bucket
+    /// marked; the marks are wrong and are cleared, the values stay.  A real
+    /// gap still shows, because the chart sees the missing bucket.
+    public mutating func clearGapMarks() {
+        for cells in [bucketsMinute, bucketsTenMinute, bucketsHour] {
+            gapCount -= cells.count(where: { $0.hasGap })
+        }
+        for i in bucketsMinute.indices { bucketsMinute[i].hasGap = false }
+        for i in bucketsTenMinute.indices { bucketsTenMinute[i].hasGap = false }
+        for i in bucketsHour.indices { bucketsHour[i].hasGap = false }
+    }
+
+    /// Rolls the raw samples that have aged out of the raw window into
+    /// buckets.  The aged ones are the front of the tier (samples arrive in
+    /// time order) and at most one batch leaves per poll, so the work stays
+    /// bounded at any poll interval; the count rule catches the odd sample
+    /// that arrived out of order.
+    private mutating func rollAgedRaw(now: TimeInterval, pollInterval: TimeInterval) -> Int {
+        guard !raw.isEmpty else { return 0 }
+        let cutoff = now - Self.rawWindow
+        let batch = Self.rawCap + Self.rawTrimSlack
+        var cut = 0
+        while cut < raw.count, raw[cut].timestamp < cutoff { cut += 1 }
+        if cut == 0 {
+            guard raw.count > batch else { return 0 }
+            cut = raw.count
+        }
+        cut = min(cut, batch)
+        let aged = Array(raw.prefix(cut))
+        raw.removeFirst(cut)
+        var opened = 0
+        for s in aged {
+            opened += routeToBucket(s, now: now, pollInterval: pollInterval)
+        }
         return opened
     }
 
@@ -396,75 +624,107 @@ public struct VolumeHistory: Codable, Sendable {
     /// rolls 1-minute buckets whose age passed 24 hours into the 10-minute
     /// tier; returns how many bucket cells were opened
     private mutating func rollMinuteBuckets(now: TimeInterval) -> Int {
-        var opened = 0
-        while let first = bucketsMinute.first,
-              first.start + first.width <= now - Self.minuteEnd {
-            let aged = bucketsMinute.removeFirst()
-            workCount += 1 // the removal
-            workCount += 1 // the fold below
-            let cell = (aged.start / Self.tenMinuteWidth).rounded(.down) * Self.tenMinuteWidth
-            if let last = bucketsTenMinute.last, last.start == cell {
-                let hadGap = bucketsTenMinute[bucketsTenMinute.count - 1].hasGap
-                bucketsTenMinute[bucketsTenMinute.count - 1].merge(aged)
-                if bucketsTenMinute[bucketsTenMinute.count - 1].hasGap && !hadGap { gapCount += 1 }
-            } else if let last = bucketsTenMinute.last, last.start > cell {
-                // a clock moved backwards past the coarser tier: the aged
-                // bucket cannot be placed and is dropped
-            } else {
-                var bucket = HistoryBucket(start: cell, width: Self.tenMinuteWidth,
-                                           sample: SizeInfo(importantCapacity: aged.minFree,
-                                                            opportunisticCapacity: aged.minFree,
-                                                            totalCapacity: aged.totalCapacity,
-                                                            timestamp: aged.start))
-                bucket.count = aged.count
-                bucket.hasGap = aged.hasGap
-                if aged.lastAt >= bucket.lastAt {
-                    bucket.lastFree = aged.lastFree
-                    bucket.lastAt = aged.lastAt
-                }
-                bucketsTenMinute.append(bucket)
-                completedBuckets += 1
-                opened += 1
-                workCount += 1
-            }
-        }
-        return opened
+        roll(Self.rollTier(bucketsMinute, into: bucketsTenMinute,
+                           width: Self.tenMinuteWidth, when: now - Self.minuteEnd),
+             source: \.bucketsMinute, coarse: \.bucketsTenMinute)
     }
 
     /// rolls 10-minute buckets whose age passed 7 days into the 1-hour tier;
     /// returns how many bucket cells were opened
     private mutating func rollTenMinuteBuckets(now: TimeInterval) -> Int {
-        var opened = 0
-        while let first = bucketsTenMinute.first,
-              first.start + first.width <= now - Self.tenMinuteEnd {
-            let aged = bucketsTenMinute.removeFirst()
-            workCount += 1 // the removal
-            workCount += 1 // the fold below
-            let cell = (aged.start / Self.hourWidth).rounded(.down) * Self.hourWidth
-            if let last = bucketsHour.last, last.start == cell {
-                bucketsHour[bucketsHour.count - 1].merge(aged)
-            } else if let last = bucketsHour.last, last.start > cell {
-                // a clock moved backwards past the coarsest tier
+        roll(Self.rollTier(bucketsTenMinute, into: bucketsHour,
+                           width: Self.hourWidth, when: now - Self.tenMinuteEnd),
+             source: \.bucketsTenMinute, coarse: \.bucketsHour)
+    }
+
+    /// Puts a tier roll back and counts its work: a rolled bucket costs a
+    /// removal and a fold, an opened cell one visit.
+    private mutating func roll(_ r: Roll,
+                               source: WritableKeyPath<VolumeHistory, [HistoryBucket]>,
+                               coarse: WritableKeyPath<VolumeHistory, [HistoryBucket]>) -> Int
+    {
+        guard r.rolled > 0 else { return 0 }
+        self[keyPath: source] = r.kept
+        self[keyPath: coarse] = r.coarse
+        workCount += 2 * r.rolled + r.opened + r.placed
+        completedBuckets += r.opened
+        if r.gapFlagged { gapCount += 1 }
+        return r.opened
+    }
+
+    /// One roll, for both tiers: moves the buckets of `cells` whose cell ended
+    /// before `when` into the coarser tier `coarse`.  The coarse bucket is
+    /// built from the *whole* aged bucket, so its maximum and the time of its
+    /// minimum survive the roll and are not lost with it.
+    private static func rollTier(_ cells: [HistoryBucket], into coarse: [HistoryBucket],
+                                 width: TimeInterval, when: TimeInterval) -> Roll
+    {
+        var cells = cells          // copy on write: nothing is copied while no bucket ages
+        var coarse = coarse
+        var result = Roll()
+        // buckets the coarse tier has already moved past: a clock that jumped,
+        // or samples that aged straight past the coarser tier.  They are
+        // placed in order at the end, not dropped: their data is the history.
+        var late: [HistoryBucket] = []
+        while let first = cells.first, first.start + first.width <= when {
+            let aged = cells.removeFirst()
+            result.rolled += 1
+            let cell = (aged.start / width).rounded(.down) * width
+            if let last = coarse.last, last.start == cell {
+                let hadGap = coarse[coarse.count - 1].hasGap
+                coarse[coarse.count - 1].merge(aged)
+                if coarse[coarse.count - 1].hasGap && !hadGap { result.gapFlagged = true }
+            } else if let last = coarse.last, last.start > cell {
+                late.append(HistoryBucket(coarsened: aged, start: cell, width: width))
             } else {
-                var bucket = HistoryBucket(start: cell, width: Self.hourWidth,
-                                           sample: SizeInfo(importantCapacity: aged.minFree,
-                                                            opportunisticCapacity: aged.minFree,
-                                                            totalCapacity: aged.totalCapacity,
-                                                            timestamp: aged.start))
-                bucket.count = aged.count
-                bucket.hasGap = aged.hasGap
-                if aged.lastAt >= bucket.lastAt {
-                    bucket.lastFree = aged.lastFree
-                    bucket.lastAt = aged.lastAt
-                }
-                bucketsHour.append(bucket)
-                completedBuckets += 1
-                opened += 1
-                workCount += 1
+                coarse.append(HistoryBucket(coarsened: aged, start: cell, width: width))
+                result.opened += 1
             }
         }
-        return opened
+        if !late.isEmpty {
+            coarse = Self.placedInOrder(late, into: coarse)
+            result.placed += late.count
+        }
+        result.kept = cells
+        result.coarse = coarse
+        return result
     }
+
+    /// Puts buckets whose cell is older than the coarse tier's last cell into
+    /// order, merging one that lands on a cell the tier already holds.  A
+    /// bucket is only ever placed here out of the order the roll made it in
+    /// when a clock jumped or samples aged straight past the coarser tier;
+    /// dropping it would lose the volume's history.
+    private static func placedInOrder(_ buckets: [HistoryBucket],
+                                      into cells: [HistoryBucket]) -> [HistoryBucket] {
+        var out = cells
+        for bucket in buckets {
+            if let index = out.firstIndex(where: { $0.start == bucket.start && $0.width == bucket.width }) {
+                var merged = out[index]
+                merged.merge(bucket)
+                out[index] = merged
+            } else if let index = out.firstIndex(where: { $0.start > bucket.start }) {
+                out.insert(bucket, at: index)
+            } else {
+                out.append(bucket)
+            }
+        }
+        return out
+    }
+
+    /// What one tier roll did.
+    private struct Roll {
+        var kept: [HistoryBucket] = []
+        var coarse: [HistoryBucket] = []
+        /// buckets that left the tier
+        var rolled = 0
+        /// coarse bucket cells opened
+        var opened = 0
+        /// buckets placed behind the coarse tier's last cell
+        var placed = 0
+        var gapFlagged = false
+    }
+
 
     /// drops 1-hour buckets whose age passed 30 days
     private mutating func trimHourBuckets(now: TimeInterval) {
@@ -503,7 +763,10 @@ public struct VolumeHistory: Codable, Sendable {
                                     expectedSpacing: Self.minuteWidth,
                                     hasGap: bucket.hasGap))
         }
-        for sample in raw where sample.timestamp >= windowStart {
+        // a sample the store has not taken as its own time yet (a clock that
+        // jumped ahead and has not been confirmed) is not plotted: it sits
+        // past the right edge of every range
+        for sample in raw where sample.timestamp >= windowStart && sample.timestamp <= now {
             out.append(HistoryEntry(size: sample,
                                     expectedSpacing: pollInterval,
                                     hasGap: false))

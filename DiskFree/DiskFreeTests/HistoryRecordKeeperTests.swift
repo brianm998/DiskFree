@@ -60,7 +60,7 @@ struct HistoryRecordKeeperTests {
     @Test func savedRecordsLoadBack() async throws {
         let dir = try tempDir()
         let keeper = try #require(HistoryRecordKeeper.local(directory: dir))
-        let history = VolumeHistory.seeded(with: [sample(10), sample(14), sample(18)])
+        let history = VolumeHistory.seeded(with: [sample(10), sample(14), sample(18)], pollInterval: 4)
         try await keeper.save(records: ["/mnt/x": history])
         #expect(await keeper.saveCount == 1)
         let records = try await keeper.loadRecords()

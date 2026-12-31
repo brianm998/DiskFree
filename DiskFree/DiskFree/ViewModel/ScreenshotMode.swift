@@ -49,9 +49,12 @@ enum ScreenshotMode {
         (DemoSpec(name: "/Volumes/Media", totalGB: 8000, startFreeGB: 3100, endFreeGB: 3050, wobbleGB: 3, phase: 0.4, isInternal: false), "nas.local"),
     ]
 
+    /// the spacing the demo samples are taken at
+    private static let demoPollInterval: TimeInterval = 30
+
     private static func records(for spec: DemoSpec, endingAt end: TimeInterval) -> [SizeInfo] {
         let count = 120
-        let step = 30.0         // 60 minutes of history
+        let step = demoPollInterval
         let giga = SizeInfo.oneGiga
         return (0..<count).map { i in
             let t = Double(i) / Double(count - 1)
@@ -85,7 +88,7 @@ enum ScreenshotMode {
             let vm = VolumeViewModel(volume: volume, color: colors[i], preferences: prefs)
             let sizes = records(for: spec, endingAt: now)
             vm.sizes = sizes
-            vm.history = VolumeHistory.seeded(with: sizes)
+            vm.history = VolumeHistory.seeded(with: sizes, pollInterval: Self.demoPollInterval)
             vm.lastSize = sizes.last
             vm.isSelected = true
             local.append(vm)
@@ -97,7 +100,7 @@ enum ScreenshotMode {
             let vm = VolumeViewModel(volume: volume, color: .purple, preferences: prefs)
             let sizes = records(for: spec, endingAt: now)
             vm.sizes = sizes
-            vm.history = VolumeHistory.seeded(with: sizes)
+            vm.history = VolumeHistory.seeded(with: sizes, pollInterval: Self.demoPollInterval)
             vm.lastSize = sizes.last
             vm.isSelected = true
             network.append(vm)

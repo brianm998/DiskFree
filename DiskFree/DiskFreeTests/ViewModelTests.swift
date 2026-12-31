@@ -188,7 +188,7 @@ struct ChartRangeTests {
         let vm = VolumeViewModel(volume: .local(vol(name)), color: .purple, preferences: Preferences())
         let samples = (0..<count).map { size(freeGB: freeGB, totalGB: totalGB, at: 1_000 + Double($0)*60) }
         vm.sizes = samples
-        if !samples.isEmpty { vm.history = VolumeHistory.seeded(with: samples) }
+        if !samples.isEmpty { vm.history = VolumeHistory.seeded(with: samples, pollInterval: 60) }
         vm.lastSize = vm.sizes.last
         return vm
     }

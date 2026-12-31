@@ -233,7 +233,7 @@ struct PreferencesTests {
         try await keeper.save(records: [:])
         let sample = SizeInfo(importantCapacity: 1, opportunisticCapacity: 1,
                               totalCapacity: 2, timestamp: 1)
-        let rec: [String: VolumeHistory] = ["x": VolumeHistory.seeded(with: [sample])]
+        let rec: [String: VolumeHistory] = ["x": VolumeHistory.seeded(with: [sample], pollInterval: 4)]
         try await keeper.save(records: rec)
         #expect(try await keeper.loadRecords().keys.sorted() == ["x"])
 
@@ -263,7 +263,7 @@ struct PreferencesTests {
         vm.now = { t }
         let sample = SizeInfo(importantCapacity: 1, opportunisticCapacity: 1,
                               totalCapacity: 2, timestamp: 1)
-        let rec: [String: VolumeHistory] = ["x": VolumeHistory.seeded(with: [sample])]
+        let rec: [String: VolumeHistory] = ["x": VolumeHistory.seeded(with: [sample], pollInterval: 4)]
         for _ in 0..<100 {
             await vm.localRecordViewUpdate(records: [:], histories: rec)
             t += 2

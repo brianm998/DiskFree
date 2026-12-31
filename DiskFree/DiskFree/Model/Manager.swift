@@ -69,6 +69,26 @@ public actor Manager: Sendable {
 
     static let knownShareExpiry: TimeInterval = 24 * 3600
 
+    /// The poll interval each kind's loop really runs at.  A bucket's gap rule
+    /// is measured against it (decision 4512), so a share polled every 30
+    /// seconds is not marked as gapped by a store that assumes 4 seconds; the
+    /// view model sets it whenever the preference changes.
+    private var localPollInterval: TimeInterval = TimeInterval(Preferences().localPollIntervalSeconds)
+    private var networkPollInterval: TimeInterval = TimeInterval(Preferences().networkPollIntervalSeconds)
+
+    func setPollIntervals(local: TimeInterval, network: TimeInterval) {
+        localPollInterval = local
+        networkPollInterval = network
+    }
+
+    /// How often the histories of volumes that gave no sample are aged
+    /// against the present time (an hour is enough: the tiers move on the
+    /// scale of hours and days, and the file is written every five minutes).
+    static let agingInterval: TimeInterval = 3_600
+
+    /// when the histories were last aged; nil ages them on the next poll
+    private var lastAging: TimeInterval?
+
     // test seams: the clock, and where network records are kept
     var clock: @Sendable () -> Date = { Date() }
     var recordDirectory: URL?
@@ -150,7 +170,13 @@ public actor Manager: Sendable {
     func loadStoredLocalVolumeRecords(volumes: [LocalVolume]) async {
         do {
             if let recordKeeper = HistoryRecordKeeper.local(directory: recordDirectory) {
+                // the migration summarises the legacy samples at the interval
+                // local volumes are really polled at
+                await recordKeeper.setPollInterval(localPollInterval)
                 let stored = try await recordKeeper.loadRecords()
+                // and the stores that were loaded age against the present time
+                // at the next poll, like every other history
+                lastAging = nil
                 let initial = Self.migrateNameKeys(stored, volumes: volumes) { a, b in
                     VolumeHistory.merged(a, b)
                 }
@@ -176,7 +202,9 @@ public actor Manager: Sendable {
                 }
             }
             if let recordKeeper = HistoryRecordKeeper.network(directory: recordDirectory) {
+                await recordKeeper.setPollInterval(networkPollInterval)
                 let stored = try await recordKeeper.loadRecords()
+                lastAging = nil
 
                 networkHistories = stored
                 Log.persistence.info("loaded stored records \(stored.count, privacy: .public)")
@@ -192,6 +220,36 @@ public actor Manager: Sendable {
     /// The per-key tiered histories, appended to on every poll.
     func localVolumeHistories() -> [String: VolumeHistory] { localHistories }
     func networkVolumeHistories() -> [String: VolumeHistory] { networkHistories }
+
+    /// Ages every stored history against `now`, connected or not, and drops a
+    /// volume whose history aged out to nothing.  Only `appending` ages the
+    /// store it appends to, so a drive that is never reconnected would keep
+    /// everything it ever stored; this runs on the slow schedule and at load,
+    /// and an unplugged drive keeps its last 30 days.
+    ///
+    /// The clock is guarded the way a sample is (decision 4528): one wrong
+    /// time is held back until later readings confirm it, so one wrong time
+    /// does not empty the histories of every drive.
+    func ageHistories(now: TimeInterval) {
+        for key in Array(localHistories.keys) {
+            guard var history = localHistories[key] else { continue }
+            history.aging(now, pollInterval: localPollInterval)
+            if history.storedCount == 0 { localHistories[key] = nil } else { localHistories[key] = history }
+        }
+        for key in Array(networkHistories.keys) {
+            guard var history = networkHistories[key] else { continue }
+            history.aging(now, pollInterval: networkPollInterval)
+            if history.storedCount == 0 { networkHistories[key] = nil } else { networkHistories[key] = history }
+        }
+    }
+
+    /// Ages the histories when the slow schedule says so.  A clock that went
+    /// backwards does not run it again until the time passes the last one.
+    private func ageHistoriesIfDue(now: TimeInterval) {
+        if let last = lastAging, now - last < Self.agingInterval { return }
+        lastAging = now
+        ageHistories(now: now)
+    }
 
     // keep track of volume sizes
 
@@ -334,6 +392,8 @@ public actor Manager: Sendable {
         }
         let networkVolumes = knownNetworkVolumes.values.map(\.volume).sorted()
         let timestamp = nowDate.timeIntervalSince1970
+        // the histories of the shares that gave no sample age too
+        ageHistoriesIfDue(now: timestamp)
 
         // one probe per mount: a hung mount keeps its thread blocked in the
         // kernel (sizeOf refuses a second probe while one is outstanding),
@@ -360,7 +420,7 @@ public actor Manager: Sendable {
                 networkMisses[volume.localMount] = nil
                 Log.network.debug("got size \(String(describing: size), privacy: .public) for \(volume.localMount, privacy: .public)")
                 var history = networkHistories[volume.localMount] ?? VolumeHistory()
-                history.appending(size)
+                history.appending(size, pollInterval: networkPollInterval)
                 networkHistories[volume.localMount] = history
             } else {
                 // no sample this poll: count it, so the share can be shown as
@@ -384,6 +444,8 @@ public actor Manager: Sendable {
         // instead of having them be very slightly different
         let now = clock()
         let timestamp = now.timeIntervalSince1970
+        // the histories of the volumes that gave no sample age too
+        ageHistoriesIfDue(now: timestamp)
 
         // all volumes are probed in parallel, off this actor; a stalled one
         // times out and simply gets no sample this poll
@@ -405,7 +467,7 @@ public actor Manager: Sendable {
         for (volume, size) in results {
             if let size {
                 var history = localHistories[volume.key] ?? VolumeHistory()
-                history.appending(size)
+                history.appending(size, pollInterval: localPollInterval)
                 localHistories[volume.key] = history
             }
         }

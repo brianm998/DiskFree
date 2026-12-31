@@ -20,7 +20,7 @@ struct VolumeViewModelTests {
                              isInternal: true, isEjectable: false)
         let m = VolumeViewModel(volume: lv, color: .blue, preferences: prefs)
         m.sizes = samples
-        if !samples.isEmpty { m.history = VolumeHistory.seeded(with: samples) }
+        if !samples.isEmpty { m.history = VolumeHistory.seeded(with: samples, pollInterval: 4) }
         m.lastSize = samples.last
         return m
     }
@@ -294,7 +294,7 @@ struct VolumeViewModelTests {
         let t = last + 1
         #expect(floor(t / w) == floor(last / w))
         var h = m.history
-        h.appending(sample(free: 90, used: 510, t: t))
+        h.appending(sample(free: 90, used: 510, t: t), pollInterval: 4)
         m.history = h
         #expect(m.chartSizes == before)
     }
@@ -307,7 +307,7 @@ struct VolumeViewModelTests {
         // first sample of the next bucket completes the previous one
         let t = (floor(samples.last!.timestamp / w) + 1) * w
         var h = m.history
-        h.appending(sample(free: 90, used: 510, t: t))
+        h.appending(sample(free: 90, used: 510, t: t), pollInterval: 4)
         m.history = h
         #expect(m.chartSizes.count == before + 1)
     }
@@ -386,7 +386,7 @@ struct VolumeViewModelTests {
         var t: TimeInterval = 0
         let end: TimeInterval = 30 * 86_400
         while t < end {
-            h.appending(sample(free: 100 + Int(t) % 50, used: 500, t: t))
+            h.appending(sample(free: 100 + Int(t) % 50, used: 500, t: t), pollInterval: 4)
             t += 4
         }
         m.history = h
