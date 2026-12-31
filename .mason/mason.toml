@@ -45,6 +45,14 @@ env = "xcode"
 # The guard lets a branch cut before the script existed run its tests instead of waiting for ever.
 health = "[ ! -f scripts/xcode-health.sh ] || bash scripts/xcode-health.sh"
 
+# The CI workflow (.github/workflows/ci.yml, job "Unit tests") is the landing
+# gate. The owner chose no freeze: a red gate shows as a red card but does not
+# block landing.
+[watch.ci]
+enabled = true
+gate = "ci.yml"
+freeze_on_gate = false
+
 
 # Which suites a change needs, from the files it touches. Entries add up, so taking
 # a path out of a broader glob needs `override`. A path no glob names runs every suite.
