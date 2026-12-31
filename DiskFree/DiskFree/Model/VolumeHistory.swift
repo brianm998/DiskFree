@@ -39,9 +39,13 @@ import Foundation
    present takes it and the entries later than it are removed;
  - a small step (a time sync of some seconds) changes nothing.
 
- Every caller passes the poll interval the loop really runs at: the gap rule
- of a bucket is measured against it (decision 4512), so a store of samples
- taken every 30 seconds is not marked as gapped by a caller that assumes 4.
+ Every caller passes the poll interval the loop really runs at, and no
+ default lets one leave it out.  A sample is judged by decision 4512's rule
+ when it is taken, at the interval in effect then, and carries that answer
+ into the bucket it is summarised into: a store of samples taken every 30
+ seconds is not marked as gapped by a caller that assumes 4, and shortening
+ the interval does not mark the samples the old, longer cadence described
+ (decision 4539).
 
  */
 
