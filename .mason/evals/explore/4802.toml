@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+task = 4802
+project = "disk_free"
+head = "31cd9667182be199e0fe71820cf032819dfa3a34"
+step = "explore"
+title = "Tiered history: network charts break into points, a wrong clock freezes free space, a damaged file loses everything"
+body = """
+## Goal
+
+Fix five faults in the tiered history that #4792 added (`DiskFree/DiskFree/Model/VolumeHistory.swift`, `HistoryRecordKeeper.swift`, `Manager.swift`; decision 4528). All five were reproduced by running the code of `main` at c32442d. Write the failing test for each fault first and see it fail, then fix it.
+
+## 1. Every network drive's long-range chart is broken into single points
+
+`VolumeHistory.appending(_:pollInterval:)` marks a bucket `hasGap` when two samples are more than three poll intervals apart, and `pollInterval` defaults to 4. `Manager.recordNetworkVolumeSizes` (`Manager.swift:363`) and `recordLocalVolumeSizes` (line 408) call `history.appending(size)` without it. Network shares are polled every 30 s, so every 1-minute bucket is marked: in a run of the real `Manager` at 30 s, 946 of 946. `chartPoints` starts a new segment at each marked entry, so the 24-hour, 7-day and 30-day lines fall apart into points that are not drawn. Local drives have it when their interval is 15 s or more.
+
+Change:
+- Pass the interval the loop really uses: the network interval for shares, the local one for local volumes, including after the preference changes while the app runs. Remove the default value of `pollInterval` from `appending`, `seeded` and what they call, so no caller can leave it out. The migration of the old files must use the interval of its kind of volume too (`HistoryRecordKeeper.migrate`).
+- When the interval has just been made shorter, the first samples after the change must not be marked as a gap because of the old, longer spacing (decision 4512 has the rule for raw samples).
+- History already saved by this version holds wrong marks. Raise the file's `formatVersion` to 2 and, on reading version 1, clear `hasGap` in all buckets, keeping everything else. A real gap longer than 1.5 bucket widths still shows, because the chart sees the missing bucket.
+
+## 2. A clock that jumps ahead freezes the drive's free space
+
+`appending` uses `now = max(newest, t)`. Aft"""
+expect = ["The result takes the owner's correction into account: The review before landing found five remaining faults, A to E. They are in the task text under 'Round 2', with measurements. Keep the work on the branch and fix only these, a failing test first for each. The rules there replace section 2 where they differ.", "The result takes the owner's correction into account: The review before landing confirmed that A to E are fixed, and found four new faults, F to I. They are in the task text under Round 3, with measurements. Keep the work on the branch and change only what these need, a failing test first for each. The rules there replace rule C where they differ.", "The result takes the owner's correction into account: Reviewer added fda3b61 by hand (two clock faults, with tests). Test this commit; no further changes are needed."]
