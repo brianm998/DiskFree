@@ -1,8 +1,12 @@
 # Disk Free — Release Notes
 
-## 1.0.0 — Mac App Store release
+## 1.0.0 — Mac App Store release (prepared, never released)
 
-First release for the Mac App Store. Since 0.1.1:
+The 1.0.0 Mac App Store work was prepared but never released: DiskFree has never
+shipped through App Store Connect. The first build MASON ships of the `disk-free`
+train is **0.1.2**, with the build-number counter starting at **1**. The list below
+is the pending 1.0.0 content — what the prepared Mac App Store release would ship
+when that release happens.
 
 **Volumes**
 - Finds NFS and WebDAV shares as well as SMB and AFP, remembers shares across relaunches, and rejects samples taken from the wrong mount
@@ -59,7 +63,7 @@ free space across local and network volumes in real time.
 **Settings**
 - Per-volume opt-in/opt-out for both local and network volumes
 - Select All / Clear All shortcuts for local volume list
-- All settings and historical records persist as JSON in the Documents folder (inside the app's sandbox container from 1.0.0)
+- All settings and historical records persist to the Documents folder as JSON
 
 ### Requirements
 
