@@ -65,6 +65,41 @@ free space across local and network volumes in real time.
 
 - macOS 15.0 or later
 
+## MASON release train
+
+Releases are driven by MASON, not by hand: MASON creates the tag
+`release/{version}-{build}` and the **draft** GitHub release with its own
+notes, and the tag push triggers `.github/workflows/release.yml`. The workflow
+builds, signs, notarizes and **attaches the built packages to that existing
+draft** (`gh release upload … --clobber`); it never creates, publishes or
+annotates a release, and nothing is submitted to the App Store for review (that
+stays a manual owner step, below). If no release exists for the tag, the attach
+job fails with `no draft release for <tag> — MASON creates it before dispatch`.
+
+Two gates run on `ubuntu-latest`, before any Xcode job and before any build
+minute is spent:
+
+- **check-secrets** names every missing signing secret and fails. The Developer
+  ID set (`APPLE_CERTIFICATE_P12_BASE64`, `APPLE_CERTIFICATE_PASSWORD`,
+  `KEYCHAIN_PASSWORD`, `APPLE_TEAM_ID`, `APPLE_API_KEY_P8_BASE64`,
+  `APPLE_API_KEY_ID`, `APPLE_API_ISSUER_ID`) is always required; the Mac App
+  Store set (`MAS_CERTIFICATE_P12_BASE64`, `MAS_CERTIFICATE_PASSWORD`,
+  `MAS_PROVISIONING_PROFILE_BASE64`) is required when `upload_to_app_store` is
+  ticked. It runs even for `dry_run`, so a dry run proves the signing path, and
+  the build job can no longer produce an unsigned package.
+- **ci-gate** fails unless the newest `ci.yml` run for the commit being built
+  concluded `success` (the same verdict `ci.yml` gives MASON landing); the
+  `ignore_ci` input overrides it with a `::warning::CI gate overridden by owner`
+  log line.
+
+Dispatch inputs: `version`, `build` (the train's integer build number —
+required for a dispatched build, and the `CFBundleVersion` used), `dry_run`
+(build and produce the `disk-free-macos` artifact but skip the asset attach and
+force App Store validate-only), `ignore_ci` and `upload_to_app_store`. A tag
+push resolves the version and build from the tag itself; a tag without a
+`-<build>` suffix fails with an error saying MASON tags releases as
+`release/{version}-{build}`.
+
 ## App Store
 
 The `app-store` job in `.github/workflows/release.yml` builds a Mac App Store
@@ -73,11 +108,12 @@ package (`disk_free_<version>_mas.pkg`, artifact `disk-free-mas`) with
 `xcrun altool`. It does not notarize. Until `MAS_CERTIFICATE_P12_BASE64` exists
 the job logs a notice and exits 0, so tag pushes keep working.
 
-On a manual run, the `upload_to_app_store` input (default off) controls whether
-the build is uploaded; when off, it is built and validated only. A manual run
-with the box ticked fails with an error naming the missing secrets if
-`MAS_CERTIFICATE_P12_BASE64` is not set; without the box, or on a tag push, the
-missing secret is only a notice.
+On a dispatched run, the `upload_to_app_store` input (default off) controls
+whether the build is uploaded; when off, it is built and validated only. A
+dispatched run with the box ticked fails in `check-secrets` — before any build
+minute is spent — naming the missing `MAS_*` secrets; without the box, or on a
+tag push, the missing secret is only a notice. With `dry_run` true the job is
+forced to `--validate-only` and never uploads.
 
 ### Upload safeguards
 
@@ -105,15 +141,19 @@ The checks live in `DiskFree/scripts/mas_checks.py` (unit-tested by
 
 ### Toolchain, build number and tests
 
-- `test`, `build` and `app-store` run on `macos-26` and select Xcode with the
-  workflow-level `XCODE_VERSION` (currently `26.6`); `xcodebuild -version` is
-  logged. To bump it, check the macos-26 image list in actions/runner-images and
-  edit `XCODE_VERSION` in `release.yml`.
-- The build number (`CFBundleVersion`) is `<run_number>.<run_attempt>`, so a
-  re-run of a failed job gets a new, unique number.
+- `test`, `build` and `app-store` run on the `xcode-27` runner image and select
+  Xcode with the workflow-level `XCODE_VERSION` (currently `27.2`);
+  `xcodebuild -version` is logged. To bump it, check the xcode-27 image list in
+  actions/runner-images and edit `XCODE_VERSION` in `release.yml`.
+- The build number (`CFBundleVersion`) is the release train's integer: on a tag
+  push, the `-<build>` suffix of `release/{version}-{build}`; on a dispatched
+  run, the `build` input. A dispatched run without an integer `build` input
+  fails in the version job, and a pushed tag without a build suffix fails with
+  the documented error.
 - The `test` job runs the unit tests (never `DiskFreeUITests`); `build` and
-  `app-store` need it.
-- A manual run without a `version` input uses the newest `release/*` tag's
+  `app-store` need it, and `test` additionally needs `check-secrets` and
+  `ci-gate`, so no Xcode job starts before both gates pass.
+- A dispatched run without a `version` input uses the newest `release/*` tag's
   version, falling back to `release.sh` only when there is no tag.
 
 ### GitHub secrets (added by hand)

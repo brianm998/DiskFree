@@ -1,8 +1,14 @@
 name: Release
 
-# Triggered by a `release/*` tag push (e.g. `git tag release/0.8.1 && git push --tags`).
-# Can also be run manually via Actions → "Run workflow" to test the pipeline
-# without creating a tag — the release-publish job is skipped in that case.
+# MASON's disk-free release train drives this workflow: MASON creates the tag
+# `release/{version}-{build}` and the **draft** GitHub release with its own
+# notes, and the workflow builds the app, signs and notarizes it, and attaches
+# its assets onto that existing draft. Nothing here creates, publishes or
+# annotates a release, and nothing here submits to the App Store for review
+# (that stays a manual owner step, see RELEASE.md).
+#
+# Can also be run manually via Actions → "Run workflow" (e.g. with dry_run) to
+# test the pipeline; the asset-attach job is skipped in that case.
 
 on:
   push:
@@ -10,8 +16,19 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version number (e.g. 0.8.1). Defaults to the newest release/* tag (release.sh if none).'
+        description: 'Version number (e.g. 0.1.2). Defaults to the newest release/* tag (release.sh if none).'
         required: false
+      build:
+        description: 'Build number (integer). The release train passes it as the -<build> suffix of release/{version}-{build}; required for a dispatched build.'
+        required: false
+      dry_run:
+        description: 'Build and produce the artifact but touch nothing public: skip attaching assets and force App Store validate-only.'
+        type: boolean
+        default: false
+      ignore_ci:
+        description: 'Owner override: continue even when ci.yml is not green for the commit being built.'
+        type: boolean
+        default: false
       upload_to_app_store:
         description: 'Upload the Mac App Store build to App Store Connect (otherwise build + validate only).'
         type: boolean
@@ -27,6 +44,9 @@ env:
 
 jobs:
   # ── Resolve the release version once ─────────────────────────────────────────
+  # On a tag push the tag is MASON's `release/{version}-{build}`: the build
+  # number is the train's integer, never a run counter. On dispatch both come
+  # from the inputs; the workflow never invents a build number of its own.
   version:
     name: Resolve version
     runs-on: ubuntu-latest
@@ -40,29 +60,147 @@ jobs:
           fetch-depth: 0
       - id: ver
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF:        ${{ github.ref }}
+          REF_NAME:   ${{ github.ref_name }}
+          IN_VERSION: ${{ inputs.version }}
+          IN_BUILD:   ${{ inputs.build }}
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/release/* ]]; then
-            V="${GITHUB_REF_NAME#release/}"
-          elif [[ -n "${{ inputs.version }}" ]]; then
-            V="${{ inputs.version }}"
-          else
-            LATEST="$(git tag -l 'release/*' --sort=-v:refname | head -1)"
-            if [[ -n "$LATEST" ]]; then
-              V="${LATEST#release/}"
+          if [[ "$EVENT_NAME" == "push" && "$REF" == refs/tags/release/* ]]; then
+            # MASON tags releases as release/{version}-{build}. Strip the
+            # trailing -<integer> as the build; a tag without one is history
+            # (the old version-only tags) and must not trigger a new build.
+            if [[ "$REF_NAME" =~ ^release/(.+)-([0-9]+)$ ]]; then
+              V="${BASH_REMATCH[1]}"
+              B="${BASH_REMATCH[2]}"
             else
-              V="$(grep '^VERSION=' DiskFree/release.sh | head -1 | sed 's/VERSION="\(.*\)"/\1/')"
+              echo "::error::tag $REF_NAME has no build suffix; MASON tags releases as release/{version}-{build} (e.g. release/0.1.2-1)"
+              exit 1
+            fi
+          else
+            V="$IN_VERSION"
+            if [[ -z "$V" ]]; then
+              LATEST="$(git tag -l 'release/*' --sort=-v:refname | head -1)"
+              if [[ -n "$LATEST" ]]; then
+                V="${LATEST#release/}"
+                # Older tags carry no build suffix; keep the version part.
+                if [[ "$V" =~ ^(.+)-([0-9]+)$ ]]; then V="${BASH_REMATCH[1]}"; fi
+              else
+                V="$(grep '^VERSION=' DiskFree/release.sh | head -1 | sed 's/VERSION="\(.*\)"/\1/')"
+              fi
+            fi
+            B="$IN_BUILD"
+            if [[ ! "$B" =~ ^[0-9]+$ ]]; then
+              echo "::error::a dispatched build needs an integer build input (got '${B}'); MASON's release train passes it as the -<build> suffix of release/{version}-{build}"
+              exit 1
             fi
           fi
-          echo "version=$V"          >> "$GITHUB_OUTPUT"
-          echo "tag=release/$V"    >> "$GITHUB_OUTPUT"
-          # Unique per re-run: CFBundleVersion must not repeat in App Store Connect.
-          echo "build_number=${{ github.run_number }}.${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
+          echo "version=$V"        >> "$GITHUB_OUTPUT"
+          echo "tag=release/$V-$B" >> "$GITHUB_OUTPUT"
+          # The train's counter: CFBundleVersion must rise with every release.
+          echo "build_number=$B"   >> "$GITHUB_OUTPUT"
+
+  # ── Fail before any build minute is spent if a secret is missing ─────────────
+  # Runs even for a dry run: a dry run must prove the signing path works.
+  check-secrets:
+    name: Check signing secrets
+    runs-on: ubuntu-latest
+    steps:
+      - name: Release trace
+        run: echo "::release-step check-secrets start"
+
+      - name: Check required secrets
+        env:
+          IN_UPLOAD: ${{ inputs.upload_to_app_store }}
+          APPLE_CERTIFICATE_P12_BASE64:  ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD:    ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD:             ${{ secrets.KEYCHAIN_PASSWORD }}
+          APPLE_TEAM_ID:                 ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY_P8_BASE64:       ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID:              ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID:           ${{ secrets.APPLE_API_ISSUER_ID }}
+          MAS_CERTIFICATE_P12_BASE64:       ${{ secrets.MAS_CERTIFICATE_P12_BASE64 }}
+          MAS_CERTIFICATE_PASSWORD:         ${{ secrets.MAS_CERTIFICATE_PASSWORD }}
+          MAS_PROVISIONING_PROFILE_BASE64:  ${{ secrets.MAS_PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          MISSING=()
+          [[ -n "$APPLE_CERTIFICATE_P12_BASE64" ]] || MISSING+=(APPLE_CERTIFICATE_P12_BASE64)
+          [[ -n "$APPLE_CERTIFICATE_PASSWORD" ]]   || MISSING+=(APPLE_CERTIFICATE_PASSWORD)
+          [[ -n "$KEYCHAIN_PASSWORD" ]]            || MISSING+=(KEYCHAIN_PASSWORD)
+          [[ -n "$APPLE_TEAM_ID" ]]                || MISSING+=(APPLE_TEAM_ID)
+          [[ -n "$APPLE_API_KEY_P8_BASE64" ]]      || MISSING+=(APPLE_API_KEY_P8_BASE64)
+          [[ -n "$APPLE_API_KEY_ID" ]]             || MISSING+=(APPLE_API_KEY_ID)
+          [[ -n "$APPLE_API_ISSUER_ID" ]]          || MISSING+=(APPLE_API_ISSUER_ID)
+          if [[ ${#MISSING[@]} -gt 0 ]]; then
+            echo "::error::missing required secrets: ${MISSING[*]}"
+            exit 1
+          fi
+          # The Mac App Store set is required only when an upload is requested.
+          if [[ "$IN_UPLOAD" == "true" ]]; then
+            MAS_MISSING=()
+            [[ -n "$MAS_CERTIFICATE_P12_BASE64" ]]      || MAS_MISSING+=(MAS_CERTIFICATE_P12_BASE64)
+            [[ -n "$MAS_CERTIFICATE_PASSWORD" ]]        || MAS_MISSING+=(MAS_CERTIFICATE_PASSWORD)
+            [[ -n "$MAS_PROVISIONING_PROFILE_BASE64" ]] || MAS_MISSING+=(MAS_PROVISIONING_PROFILE_BASE64)
+            if [[ ${#MAS_MISSING[@]} -gt 0 ]]; then
+              echo "::error::upload_to_app_store was ticked but these secrets are missing: ${MAS_MISSING[*]}. Add the MAS_* secrets (MAS_CERTIFICATE_P12_BASE64, MAS_CERTIFICATE_PASSWORD, MAS_PROVISIONING_PROFILE_BASE64)."
+              exit 1
+            fi
+          fi
+          echo "All required signing secrets are present."
+          echo "::release-step check-secrets done"
+
+      - name: Release trace (failure)
+        if: failure()
+        run: echo "::release-step check-secrets fail"
+
+  # ── Refuse to build a commit whose CI is not green ────────────────────────────
+  # ci.yml gates MASON landing (.mason/mason.toml, [watch.ci]); this applies
+  # the same verdict to the commit being released.
+  ci-gate:
+    name: CI gate
+    runs-on: ubuntu-latest
+    needs: [check-secrets]
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Release trace
+        run: echo "::release-step ci-gate start"
+
+      - name: Check ci.yml for this commit
+        env:
+          SHA:       ${{ github.sha }}
+          IGNORE_CI: ${{ inputs.ignore_ci }}
+          GH_TOKEN:  ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RUNS_JSON="$(gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$SHA" --limit 1 --json conclusion,databaseId,htmlUrl 2>/dev/null)" || RUNS_JSON=""
+          CONCLUSION="$(jq -r '.[0].conclusion // empty' <<<"$RUNS_JSON" 2>/dev/null)" || CONCLUSION=""
+          RUN_URL="$(jq -r '.[0].htmlUrl // empty' <<<"$RUNS_JSON" 2>/dev/null)" || RUN_URL=""
+          if [[ "$CONCLUSION" == "success" ]]; then
+            echo "ci.yml concluded success on ${SHA} (${RUN_URL})."
+          elif [[ "$IGNORE_CI" == "true" ]]; then
+            echo "::warning::CI gate overridden by owner: the newest ci.yml run for ${SHA} concluded '${CONCLUSION:-none found}'${RUN_URL:+ (${RUN_URL})}"
+            echo "Continuing because the ignore_ci input is true."
+          else
+            echo "::error::ci.yml is not green for ${SHA}: the newest ci.yml run concluded '${CONCLUSION:-none found}'. Fix CI, or re-run with ignore_ci=true to override."
+            exit 1
+          fi
+          echo "::release-step ci-gate done"
+
+      - name: Release trace (failure)
+        if: failure()
+        run: echo "::release-step ci-gate fail"
 
   # ── Unit tests (never the UI tests) ──────────────────────────────────────────
   test:
     name: Unit tests
     runs-on: xcode-27
+    needs: [version, check-secrets, ci-gate]
     steps:
+      - name: Release trace
+        run: echo "::release-step test start"
+
       - uses: actions/checkout@v4
 
       - name: Select Xcode
@@ -81,13 +219,25 @@ jobs:
             -skip-testing:DiskFreeUITests \
             CODE_SIGNING_ALLOWED=NO
 
+      - name: Release trace (done)
+        run: echo "::release-step test done"
+
+      - name: Release trace (failure)
+        if: failure()
+        run: echo "::release-step test fail"
+
   # ── Build, sign, notarize, and package DiskFree ───────────────────────────────
+  # Always signed: check-secrets has verified the Developer ID secrets, and an
+  # unsigned package must never be attached to a release.
   build:
     name: Build macOS App
     runs-on: xcode-27
     needs: [version, test]
 
     steps:
+      - name: Release trace
+        run: echo "::release-step build start"
+
       - uses: actions/checkout@v4
 
       - name: Select Xcode
@@ -102,18 +252,19 @@ jobs:
           restore-keys: xcode-
 
       # Import Developer ID Application + Installer certs into a throwaway
-      # keychain. Skips gracefully (has_cert=false) if the secret is absent.
+      # keychain. check-secrets already verified the secret exists; if it is
+      # still missing, fail — never build an unsigned package.
       - name: Import Developer ID certificate
         id: cert
         env:
           P12_B64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
           P12_PASS: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           KC_PASS: ${{ secrets.KEYCHAIN_PASSWORD }}
+          TEAM: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           if [[ -z "$P12_B64" ]]; then
-            echo "APPLE_CERTIFICATE_P12_BASE64 not set — skipping signing"
-            echo "has_cert=false" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "::error::APPLE_CERTIFICATE_P12_BASE64 is not set — refusing to build an unsigned package"
+            exit 1
           fi
           KC="$RUNNER_TEMP/build.keychain"
           P12="$RUNNER_TEMP/certs.p12"
@@ -131,7 +282,6 @@ jobs:
           security list-keychains -d user -s "$KC" \
             $(security list-keychains -d user | tr -d '"')
           security find-identity -v "$KC"
-          TEAM="${{ secrets.APPLE_TEAM_ID }}"
           APP_N=$(security find-identity -v "$KC" | grep -c "Developer ID Application:.*${TEAM}" || true)
           PKG_N=$(security find-identity -v "$KC" | grep -c "Developer ID Installer:.*${TEAM}"  || true)
           if [[ "$APP_N" -lt 1 || "$PKG_N" -lt 1 ]]; then
@@ -146,11 +296,9 @@ jobs:
             | grep "Developer ID Application:.*${TEAM}" \
             | head -1 \
             | sed 's/.*"\(.*\)"/\1/')
-          echo "has_cert=true"             >> "$GITHUB_OUTPUT"
           echo "sign_identity=$APP_IDENTITY" >> "$GITHUB_OUTPUT"
 
       - name: Stage App Store Connect API key
-        if: steps.cert.outputs.has_cert == 'true'
         env:
           KEY_B64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
           KEY_ID:  ${{ secrets.APPLE_API_KEY_ID }}
@@ -168,17 +316,12 @@ jobs:
           APPLE_API_KEY_PATH:  ${{ runner.temp }}/private_keys/AuthKey_${{ secrets.APPLE_API_KEY_ID }}.p8
           APPLE_API_KEY_ID:    ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
-          HAS_CERT:            ${{ steps.cert.outputs.has_cert }}
         run: |
-          SIGN_ARGS=()
-          if [[ "$HAS_CERT" == "true" && -n "$SIGN_IDENTITY" ]]; then
-            SIGN_ARGS+=(--sign "$SIGN_IDENTITY" --notarize)
-          fi
           cd DiskFree && ./release.sh \
             --version "$VERSION" \
             --build-number "$BUILD_NUMBER" \
             --out "../dist" \
-            "${SIGN_ARGS[@]}"
+            --sign "$SIGN_IDENTITY" --notarize
 
       - name: Clean up keychain and API key
         if: always()
@@ -192,9 +335,17 @@ jobs:
           path: dist/*.pkg
           if-no-files-found: error
 
+      - name: Release trace (done)
+        run: echo "::release-step build done"
+
+      - name: Release trace (failure)
+        if: failure()
+        run: echo "::release-step build fail"
+
   # ── Build, sign and upload the Mac App Store package ─────────────────────────
-  # No-op (exit 0) until the MAS_* secrets exist, except a manual run that asked
-# for an upload, which fails.
+  # No-op (exit 0) until the MAS_* secrets exist. When an upload was requested
+  # and those secrets are missing, check-secrets fails before any build minute.
+  # With dry_run the job is forced to --validate-only and never uploads.
   app-store:
     name: Mac App Store
     runs-on: xcode-27
@@ -319,11 +470,13 @@ jobs:
           APPLE_API_KEY_PATH:  ${{ runner.temp }}/private_keys/AuthKey_${{ secrets.APPLE_API_KEY_ID }}.p8
           APPLE_API_KEY_ID:    ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
-          # Tag pushes upload; manual runs upload only when the input is true.
+          # Tag pushes upload; dispatched runs upload only when the input is
+          # true, and never under dry_run.
           DO_UPLOAD: ${{ github.event_name != 'workflow_dispatch' || inputs.upload_to_app_store }}
+          DRY:       ${{ inputs.dry_run }}
         run: |
           MODE=(--validate-only)
-          if [[ "$DO_UPLOAD" == "true" ]]; then
+          if [[ "$DO_UPLOAD" == "true" && "$DRY" != "true" ]]; then
             MODE=(--upload)
           fi
           cd DiskFree && ./release.sh \
@@ -331,7 +484,7 @@ jobs:
             --build-number "$BUILD_NUMBER" \
             --out "../dist-mas" \
             --app-store "${MODE[@]}"
-          if [[ "$DO_UPLOAD" == "true" ]]; then
+          if [[ "$DO_UPLOAD" == "true" && "$DRY" != "true" ]]; then
             echo "uploaded=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -384,17 +537,23 @@ jobs:
           path: dist-mas/*_mas.pkg
           if-no-files-found: error
 
-  # ── Publish draft GitHub Release ──────────────────────────────────────────────
-  # Skipped on workflow_dispatch so you can test the build without creating a release.
-  release-publish:
-    name: Publish Release
+  # ── Attach the built assets to the draft release MASON created ───────────────
+  # MASON creates the `release/{version}-{build}` tag and the draft GitHub
+  # release with its own notes; this job only attaches the built packages.
+  # It never creates, publishes or annotates a release, and it is skipped for
+  # a dry run, which must touch nothing public.
+  upload-assets:
+    name: Attach release assets
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/release/')
+    if: ${{ !inputs.dry_run }}
     needs: [version, build]
     permissions:
       contents: write
 
     steps:
+      - name: Release trace
+        run: echo "::release-step upload start"
+
       - uses: actions/download-artifact@v4
         with:
           path: release-artifacts/
@@ -402,10 +561,24 @@ jobs:
       - name: List release artifacts
         run: find release-artifacts -type f | sort
 
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name:               ${{ needs.version.outputs.tag }}
-          name:                   DiskFree ${{ needs.version.outputs.version }}
-          draft:                  true
-          generate_release_notes: true
-          files:                  release-artifacts/**/*
+      - name: Attach assets to the draft release
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,databaseId; then
+            echo "::error::no draft release for $TAG — MASON creates it before dispatch"
+            exit 1
+          fi
+          FILES=()
+          while IFS= read -r f; do FILES+=("$f"); done < <(find release-artifacts -type f | sort)
+          if [[ ${#FILES[@]} -eq 0 ]]; then
+            echo "::error::no build artifacts to attach for $TAG"
+            exit 1
+          fi
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" "${FILES[@]}" --clobber
+          echo "::release-step upload done"
+
+      - name: Release trace (failure)
+        if: failure()
+        run: echo "::release-step upload fail"
