@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: MIT
+# MASON's release train for DiskFree: the macOS app `disk-free`, the Mac App
+# Store line. Settings: the owner's release-setup session of 2027-01-01
+# (task #5029); contracts: decisions 4773 and 4774. Protected: lands through
+# the owner's approval; MASON reads it from the base commit.
+
+schema = 1
+
+[[train]]
+name = "disk-free"
+# Everything except the pipeline's own files, the docs and the tests.
+scope = { paths = ["**"], exclude = [".mason", "docs", "DiskFree/DiskFreeTests", "DiskFree/DiskFreeUITests", "DiskFree/scripts/test_*.py"] }
+# Version-only tags (release/0.1.0, release/0.1.1) are history and the notes'
+# baseline; only release/{version}-{build} names a new build.
+tag = "release/{version}-{build}"
+legacy_tags = ["release/{version}"]
+branch_model = "bump-commit"
+provider = "github-actions"
+# TestFlight joins when enabled (a later task, after #5027).
+destinations = [{ kind = "github-draft" }]
+
+[train.version]
+# MARKETING_VERSION is the key bump-version.sh stamps too (decision 4774).
+scheme = "semver"
+files = [{ path = "DiskFree/DiskFree.xcodeproj/project.pbxproj", pattern = 'MARKETING_VERSION = ([0-9]+\.[0-9]+\.[0-9]+);' }]
+
+[train.build]
+# MASON allocates the counter (first build 1, never reset); the workflow
+# carries it as its `build` input and release.sh stamps CURRENT_PROJECT_VERSION
+# with it (4773). Not a file rule: reading the file's 1 back would start the
+# next build at 2.
+input = "build"
+
+[train.github]
+# check-secrets and ci-gate in the workflow are the secrets check and the CI
+# gate with the logged ignore_ci override (4773); no secrets listed here.
+workflows = [{ file = ".github/workflows/release.yml", required = true }]
+version = "version"
+build = "build"
+dry_run = "dry_run"
+
+[train.assets]
+# The Developer ID .pkg on MASON's draft (artifact disk-free-macos).
+patterns = ["disk_free_{version}.pkg"]
