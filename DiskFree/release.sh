@@ -8,7 +8,7 @@ set -e
 #   ./release.sh --version 0.8.1 --notarize
 #
 # App Store uploads need a build number that rises on every upload of the same
-# version; pass --build-number N (defaults to the version string).
+# version; pass --build-number N (a positive integer; defaults to 1).
 #
 # CI usage (uses App Store Connect API key from env vars):
 #   ./release.sh --version 0.8.1 --sign "Developer ID Application: ..." --notarize
@@ -77,7 +77,7 @@ if $UPLOAD || $VALIDATE; then
         || usage_error "--upload requires APPLE_API_KEY_PATH, APPLE_API_KEY_ID and APPLE_API_ISSUER_ID"
 fi
 
-BUILD_NUMBER="${BUILD_NUMBER:-$VERSION}"
+BUILD_NUMBER="${BUILD_NUMBER:-1}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MAS_BUNDLE_ID=com.brianinthethecloud.DiskFree
@@ -126,9 +126,11 @@ PKG_NAME="${BUILD_DIR}/disk_free_${VERSION}.pkg"
 rm -rf "${BUILD_DIR}"
 mkdir -p "${BUILD_DIR}"
 
-# stamp version into project
-perl -pi -e "s/MARKETING_VERSION = [^;]*/MARKETING_VERSION = ${VERSION}/" DiskFree.xcodeproj/project.pbxproj
-perl -pi -e "s/CURRENT_PROJECT_VERSION = [^;]*/CURRENT_PROJECT_VERSION = ${BUILD_NUMBER}/" DiskFree.xcodeproj/project.pbxproj
+# Stamp version and build number into the project. The script validates both
+# values and fails (set -e aborts the build) if either pattern matched zero
+# times, so a silently unchanged pbxproj can never reach xcodebuild.
+"$HERE/scripts/bump-version.sh" "$VERSION" "$BUILD_NUMBER" \
+    "$HERE/DiskFree.xcodeproj/project.pbxproj"
 
 # CI passes --sign to use manual signing with the imported cert; local builds
 # use the project's automatic signing with the developer's own keychain.
